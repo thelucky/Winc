@@ -1,11 +1,34 @@
 //! 命令面板（`⇧⌘P`）。
 //!
 //! 命令面板与快速打开共用同一张卡片：输入框以 `>` 开头时列出命令，否则列出文件。
-//! 命令列表和快捷键都来自键位表。本模块同时提供命令、符号两种列表共用的模糊匹配函数
+//! 内置命令和快捷键来自键位表，文件收藏来自用户配置目录的 `Favorites.winc-commands`。
+//! 本模块同时提供命令、符号两种列表共用的模糊匹配函数
 //! [`needle`] 和 [`rate`]。
 
 use super::*;
 use crate::keymap::{self, Action};
+
+const FAVORITES_FILE: &str = "Favorites.winc-commands";
+const OPEN_FILE_COMMAND: &str = "open_file";
+
+/// 读取命令配置中的文件收藏；无效项及其他命令忽略，路径必须是绝对路径。
+fn parse_favorites(text: &str) -> Vec<(String, PathBuf)> {
+    use winc_config::Json;
+    let Some((Json::Array(items), _)) = Json::parse_jsonc(text) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if item.get("command")?.as_str()? != OPEN_FILE_COMMAND {
+                return None;
+            }
+            let caption = item.get("caption")?.as_str()?;
+            let path = PathBuf::from(item.get("args")?.get("file")?.as_str()?);
+            (!caption.trim().is_empty() && path.is_absolute()).then(|| (caption.to_owned(), path))
+        })
+        .collect()
+}
 
 /// 命令面板列出的命令列表。
 ///
@@ -114,6 +137,18 @@ pub(in crate::app) fn matched(needle: &[char], text: &str) -> Vec<usize> {
 }
 
 impl App {
+    /// 每次打开面板时重读收藏，之后输入查询只筛选内存中的列表。
+    #[allow(clippy::disallowed_methods, reason = "只读取本机用户配置目录中的收藏")]
+    pub(in crate::app) fn load_palette_favorites(&mut self) {
+        self.overlays.picker.favorites = self
+            .store
+            .config_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path.with_file_name(FAVORITES_FILE)).ok())
+            .map(|text| parse_favorites(&text))
+            .unwrap_or_default();
+    }
+
     /// 命令面板里查询（去掉开头的 `>`）在命令名 `text` 里命中的字符下标：画的时候标出来。
     pub(crate) fn palette_matched(&self, text: &str) -> Vec<usize> {
         matched(
@@ -126,6 +161,7 @@ impl App {
     ///
     /// 命令面板即预填 `>` 的快速打开；删除 `>` 后回到文件列表。
     pub(in crate::app) fn open_palette(&mut self) {
+        self.load_palette_favorites();
         self.finish_name_input();
         self.overlays.picker.places = None;
         self.overlays.picker.branch_rows = None;
@@ -196,20 +232,42 @@ impl App {
             self.overlays.picker.recent = recent.len();
             hits.splice(0..0, recent);
         }
+        // 收藏下标接在内置命令之后，不改变原有命令的下标和最近使用记录。
+        let needle = needle(&query);
+        let mut favorites: Vec<_> = self
+            .overlays
+            .picker
+            .favorites
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (caption, _))| {
+                let score = if needle.is_empty() {
+                    Some(0)
+                } else {
+                    rate(&needle, caption)
+                }?;
+                Some((score, palette().len() + i))
+            })
+            .collect();
+        favorites.sort();
+        hits.extend(favorites.into_iter().map(|(_, i)| i));
         self.overlays.picker.hits = hits;
     }
 
-    /// 执行选中的命令：关闭面板，并将该命令记为最近执行（最多保留 5 条）。
+    /// 执行选中的命令：收藏直接打开文件，内置命令记为最近执行（最多保留 5 条）。
     pub(in crate::app) fn palette_accept(&mut self) {
-        let Some(&action) = self
-            .overlays
-            .picker
-            .hits
-            .get(self.overlays.picker.selected)
-            .and_then(|&i| palette().get(i))
-        else {
+        let Some(&index) = self.overlays.picker.hits.get(self.overlays.picker.selected) else {
             return;
         };
+        if let Some(index) = index.checked_sub(palette().len()) {
+            if let Some((_, path)) = self.overlays.picker.favorites.get(index) {
+                let path = path.clone();
+                self.close_picker();
+                self.open_path(&path);
+            }
+            return;
+        }
+        let action = palette()[index];
         self.close_picker();
         self.history.commands.retain(|&a| a != action);
         self.history.commands.insert(0, action);

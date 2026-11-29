@@ -127,6 +127,7 @@ impl App {
             return;
         }
 
+        self.load_palette_favorites();
         self.finish_name_input();
         self.overlays.picker.places = None;
         self.overlays.picker.branch_rows = None;
@@ -741,6 +742,8 @@ pub struct Picker {
     pub(crate) input: TextField,
     /// 当前查询命中的文件索引下标。
     pub(crate) hits: Vec<usize>,
+    /// 用户配置的文件收藏（显示名称、绝对路径），命令面板中接在内置命令之后。
+    pub(crate) favorites: Vec<(String, PathBuf)>,
     /// 当前选中的结果在 `Picker::hits` 中的序号（从 0 起）。
     pub(crate) selected: usize,
     /// 分支选择器打开时自动选中的行（`Picker::selected` 的值）；移动选中项或输入查询后为 `None`。
@@ -806,6 +809,7 @@ impl Default for Picker {
             doc: None,
             input: TextField::default(),
             hits: Vec::new(),
+            favorites: Vec::new(),
             selected: 0,
             default: None,
             recent: 0,

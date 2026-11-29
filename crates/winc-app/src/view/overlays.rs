@@ -753,7 +753,17 @@ fn draw_palette_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
 
     let scroll = drawn_scroll(app.overlays.picker.scroll);
     for i in parts.visible(scroll, app.overlays.picker.hits.len()) {
-        let Some(&action) = crate::app::palette().get(app.overlays.picker.hits[i]) else {
+        let index = app.overlays.picker.hits[i];
+        let (title, detail, shortcut) = if let Some(&action) = crate::app::palette().get(index) {
+            (action.title(), action.english(), keymap::shortcut(action))
+        } else if let Some((caption, path)) = app
+            .overlays
+            .picker
+            .favorites
+            .get(index - crate::app::palette().len())
+        {
+            (caption.as_str(), path.to_str().unwrap_or_default(), None)
+        } else {
             continue;
         };
         let row = parts.row(i, scroll);
@@ -761,7 +771,7 @@ fn draw_palette_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
         draw_pick_row(app, frame, row, i, clip);
 
         let mut right = row.right() - 14.0;
-        if let Some(shortcut) = keymap::shortcut(action) {
+        if let Some(shortcut) = shortcut {
             right -= frame.measure(Font::ui(app.fonts.ui_small), &shortcut);
             ui_text_small(frame, app, right, row, &shortcut, p.text_dim, clip);
             right -= 16.0;
@@ -774,14 +784,13 @@ fn draw_palette_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
         }
 
         // 查询命中的字用强调色标出来：中文名、英文名谁命中标谁。
-        let title = action.title();
         let marked = app.palette_matched(title);
         let at = (row.x + PICKER_TEXT_X, row);
         let x = marked_label(frame, app, app.fonts.ui, at, title, &marked, p.text, clip);
         let room = (right - x - 8.0).max(0.0);
         if room > 20.0 {
-            let english = ellipsize(frame, action.english(), app.fonts.ui_small, room);
-            let marked = if english.len() == action.english().len() {
+            let english = ellipsize(frame, detail, app.fonts.ui_small, room);
+            let marked = if english.len() == detail.len() {
                 app.palette_matched(&english)
             } else {
                 Vec::new()
