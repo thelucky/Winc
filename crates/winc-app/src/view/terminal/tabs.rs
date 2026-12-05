@@ -18,7 +18,8 @@ pub(super) fn draw_header_tabs(
     (x, hits)
 }
 
-/// 结果放在面板里时，在最左边绘制「搜索」标签；返回终端标签可用的区域和可点的部位。
+/// 结果放在面板里时，在最左边绘制「搜索」标签（列出的是位置浮窗放进来的条目时以种类为名，如
+/// 「书签」）；返回终端标签可用的区域和可点的部位。
 fn draw_search_tab(
     app: &App,
     frame: &mut Frame<'_>,
@@ -26,12 +27,15 @@ fn draw_search_tab(
     y: f32,
 ) -> (Rect, Vec<(Rect, HeaderHit)>) {
     // 「搜索」标签属于面板，放在第一栏。
-    let first = app.terminal.panel_groups().next() == Some(app.terminal.group_at);
+    let first = app.terminal.dock_groups(Dock::Primary).next() == Some(app.terminal.group_at);
     if !app.search_dialog.docked || !first {
         return (area, Vec::new());
     }
     let p = &*app.palette;
-    let label = winc_i18n::t!("workspace-search-dock-tab");
+    let label = (app.search_dialog.pinned)
+        .map_or(winc_i18n::t!("workspace-search-dock-tab"), |kind| {
+            kind.title()
+        });
     let w = (frame.measure(Font::ui(app.fonts.ui), label) + 36.0)
         .clamp(TAB_SQUEEZED, (area.w * 0.4).max(TAB_SQUEEZED));
     let rect = Rect::new(area.x, y, w, TAB_H);

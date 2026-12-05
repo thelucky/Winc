@@ -9,6 +9,7 @@
 
 mod accessibility;
 mod app_menu;
+mod command_menus;
 mod dialogs;
 mod display_link;
 // 测试中以 `TreeState::dragged_out` 代替系统的拖放。
@@ -28,6 +29,9 @@ pub use app_menu::{
     add_install_command_menu, add_release_notes_menu, add_settings_menu, intercept_quit,
     on_menu_command, on_open_files, on_reopen, suspend_menu_shortcuts,
 };
+pub use command_menus::{
+    CommandItem, CommandMenu, CommandMenuKind, on_command_menus, set_command_menus,
+};
 pub use dialogs::{
     AlertButton, MOD_COMMAND, MenuIcon, MenuItem, MenuPlace, Panel, alert, key_equivalent,
     popup_menu, show_panel,
@@ -41,14 +45,14 @@ pub use folder_menu::{FolderItem, on_folder_menu, popup_folder_menu};
 // 测试中由 `App` 上的字段代替剪贴板，不使用这两个函数。
 pub use accessibility::{SelectedText, expose_selection, publish_selection};
 #[cfg_attr(test, allow(unused_imports))]
-pub use pasteboard::{pasteboard_has_image, pasteboard_png};
+pub use pasteboard::{pasteboard_has_image, pasteboard_png, set_pasteboard_png};
 pub use recent_documents::sync_recent_documents;
 pub use text_input::{hook_text_input, with_inserted_text};
 pub use updates::{check as check_for_updates, start as start_updates};
 pub use window::{
     TrafficLights, has_sheet, keep_title_bar_drags, make_invisible, mouse_location, os_version,
     preferred_language, reduce_motion, show_without_focus, title_bar_double_click,
-    topmost_at_cursor, under_cursor,
+    topmost_at_cursor, under_cursor, window_corner_radii,
 };
 pub use window_menu::add_window_menus;
 

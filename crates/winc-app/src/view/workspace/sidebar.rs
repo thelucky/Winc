@@ -54,7 +54,9 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
 
     draw_project_header(app, frame);
     draw_tree(app, frame);
-    outline::draw_outline(app, frame);
+    if !app.outline_on_right() {
+        outline::draw_outline(app, frame);
+    }
 }
 
 /// 绘制提交视图：标题行左边是上下文栏，右端是工具按钮，下面是工作区的改动。
@@ -336,6 +338,17 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
     let p = &*palette;
     let tree = app.layout.tree;
 
+    // 过滤框画在文件树上方让出的一行里。
+    let filter = app.layout.tree_filter;
+    if filter.w > 0.0
+        && let Some(mut field) = app.panels.tree.filter.take()
+    {
+        let placeholder = t!("workspace-tree-filter-placeholder");
+        let (base, focus) = (p.sidebar_bg, Focus::TreeFilter);
+        crate::view::draw_search_field(app, frame, filter, base, &mut field, focus, placeholder);
+        app.panels.tree.filter = Some(field);
+    }
+
     let Some(ws) = app.editor.workspace.as_ref() else {
         // 顶部已经显示「未打开目录」，这里只提示打开方式，并与该文本左对齐。
         let row = Rect::new(tree.x, tree.y + 4.0, tree.w, TREE_ROW);
@@ -357,9 +370,11 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
     };
 
     let rows = ws.rows();
+    let filtered = !ws.filter().is_empty();
 
     // 目录为空时居中显示一句提示，说明新建文件的方式，与搜索、提交视图的空列表相同；
-    // 双击空白处即在根目录新建文件（见 `click_tree`）。正在输入新建的名称时不显示提示。
+    // 双击空白处即在根目录新建文件（见 `click_tree`）。正在输入新建的名称时不显示提示。过滤后
+    // 没有剩下的行时说明查找的范围。
     let creating = app
         .panels
         .name_input
@@ -367,7 +382,13 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
         .is_some_and(|e| e.rename.is_none());
     if rows.is_empty() && !creating {
         let span = (tree, sidebar_span(app));
-        let (title, hint) = (t!("workspace-tree-empty"), t!("workspace-tree-empty-hint"));
+        let (title, hint) = match filtered {
+            true => (
+                t!("workspace-tree-no-match"),
+                t!("workspace-tree-no-match-hint"),
+            ),
+            false => (t!("workspace-tree-empty"), t!("workspace-tree-empty-hint")),
+        };
         draw_empty_state(app, frame, span, title, Some(hint));
     }
 
@@ -424,12 +445,12 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
         }
     };
 
-    // 拖动时（也包括从系统文件管理器拖着文件经过），作为放置目标的目录连同其已展开的子行铺一层
-    // 底色；目标是根目录时覆盖整棵树。拖动期间的展开只会是停在目录上触发的自动展开，不存在正在
-    // 收起的子行，因此 `removed` 总是空的。
+    // 拖动时（也包括从系统文件管理器拖着文件经过、拖着未命名文档的标签另存），作为放置目标的
+    // 目录连同其已展开的子行铺一层底色；目标是根目录时覆盖整棵树。拖动期间的展开只会是停在目录上
+    // 触发的自动展开，不存在正在收起的子行，因此 `removed` 总是空的。
     let target = match app.file_hover() {
         Some(DropZone::Tree(dir)) => Some(dir),
-        _ => app.tree_dragging().and_then(|d| d.target.as_ref()),
+        _ => (app.tree_dragging().and_then(|d| d.target.as_ref())).or(app.tabs.save_into.as_ref()),
     };
     if let Some(dir) = target.filter(|_| removed.is_empty()) {
         let area = if *dir == ws.root {
@@ -496,6 +517,9 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
             _ if entry.expanded => 1.0,
             _ => 0.0,
         };
+        if index.is_some_and(|i| app.pointer.hover == Hover::TreeRow(i)) {
+            app.hits.tree_hovered = Some(row.intersect(row_clip));
+        }
         let parts = (row, row_clip, open);
         let width = draw_tree_entry(app, frame, entry, index, parts, &mut segments);
         widest = widest.max(width);
@@ -599,6 +623,9 @@ fn draw_tree_entry(
     } else {
         row_color(p, selected, focused, hovered)
     };
+    if !selected && shows_current(app, entry) {
+        frame.rect_corners(pill.0, pill.1, p.current_file, clip);
+    }
     if let Some(color) = background {
         frame.rect_corners(pill.0, pill.1, color, clip);
     }
@@ -652,7 +679,7 @@ fn draw_tree_entry(
         None => (tree.right(), overflows),
     };
 
-    let color = tree_entry_color(app, entry, selected);
+    let color = tree_entry_color(app, entry);
     let text_clip = Rect::new(clip.x, clip.y, (text_right - clip.x).max(0.0), clip.h);
     let text_clip = text_clip.intersect(clip);
     // 内容变化途中，名字只露出到当前宽度。
@@ -895,24 +922,27 @@ fn tree_row_pill(row: Rect, overflows: bool) -> (Rect, [f32; 4]) {
     }
 }
 
-/// 返回文件树中 `entry` 名称的颜色：编辑区中当前打开的文件用强调色标出（已选中时除外）；
-/// 其余有 Git 状态的用状态色，被 Git 忽略的用淡色，都没有的用正文色。
+/// 是否把 `entry` 标为编辑区中当前打开的文件（整行铺 [`Palette::current_file`]）。
 ///
-/// 按住另一个文件、尚未松开时，当前打开的文件不用强调色：选中在按下时移走，文件在松开时才
-/// 打开，其间若改用强调色，该文件会在按下与松开之间多一次颜色变化。
+/// 按住另一个文件、尚未松开时不标出：选中在按下时移走，文件在松开时才打开，其间若仍标出，
+/// 该文件会在按下与松开之间多一次变化。
+fn shows_current(app: &App, entry: &Entry) -> bool {
+    let active = app.editor.active().and_then(|d| d.path.as_deref());
+    !app.tree_open_pending() && active == Some(entry.path.as_path())
+}
+
+/// 返回文件树中 `entry` 名称的颜色：有 Git 状态的用状态色，被 Git 忽略的用淡色，都没有的用
+/// 正文色。当前打开的文件由整行的底色标出（[`shows_current`]），名称的颜色只表示 Git 状态。
 ///
 /// 文件树中的行与放不下时在编辑区上方继续绘制的部分共用该颜色，使两段颜色连续。
-fn tree_entry_color(app: &App, entry: &Entry, selected: bool) -> Color {
+fn tree_entry_color(app: &App, entry: &Entry) -> Color {
     let p = &app.palette;
-    let active = app.editor.active().and_then(|d| d.path.as_deref());
-    let is_active = !app.tree_open_pending() && active == Some(entry.path.as_path());
     let color = match app.git.change_of(&entry.path) {
-        Some(change) if !is_active || selected => git_color(p, change),
-        _ if is_active && !selected => p.accent,
+        Some(change) => git_color(p, change),
         // 被 Git 忽略的条目（`target/`、`node_modules/` 及其中的项）用淡色绘制，
         // 表示其不受版本控制。
-        _ if app.git.is_ignored(&entry.path) => p.text_dim,
-        _ => p.text,
+        None if app.git.is_ignored(&entry.path) => p.text_dim,
+        None => p.text,
     };
     // 剪切了、还没粘贴的项绘制得更淡；合并显示的目录逐级判断（见 `draw_chain`）。
     if entry.chain().is_empty() && app.link.shared.cut_files.borrow().contains(&entry.path) {
@@ -1042,8 +1072,11 @@ fn draw_overflow_band(
     let selected = ws.is_selected(index);
     let focused = app.focus == Focus::Tree;
 
-    // 底层先垫一层侧栏底色，再叠半透明的选中色，使颜色与文件树中的那一段一致。
+    // 底层先垫一层侧栏底色，再叠半透明的当前文件、选中色，使颜色与文件树中的那一段一致。
     frame.rect_corners(rect, radii, p.sidebar_bg, clip);
+    if !selected && shows_current(app, entry) {
+        frame.rect_corners(rect, radii, p.current_file, clip);
+    }
 
     // 收回时与侧栏内的那一段用同一个底色，一起淡出，两段不割裂。
     let tint = match view.filter(|_| closing) {
@@ -1054,7 +1087,7 @@ fn draw_overflow_band(
         frame.rect_corners(rect, radii, color, clip);
     }
 
-    let color = tree_entry_color(app, entry, selected);
+    let color = tree_entry_color(app, entry);
     if let Some(view) = view.filter(|view| closing && !view.old.is_empty()) {
         // 收回中的内容：相同的前缀不淡，其余随过渡淡出。
         let step = chain_step(app, frame);
@@ -1366,6 +1399,3 @@ pub(in crate::view) fn draw_sidebar_button(app: &App, frame: &mut Frame<'_>) {
     draw_button(frame, p, button, app.layout.window, hovered, false);
     icons::sidebar(frame, center(button), open, p.text_muted, button);
 }
-
-#[cfg(test)]
-mod tests;

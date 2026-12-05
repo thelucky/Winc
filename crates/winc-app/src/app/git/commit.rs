@@ -478,6 +478,8 @@ pub enum CommitTarget {
     Log,
     /// 标题行的「刷新」：重新读取状态和分支，读取期间图标旋转。
     Refresh,
+    /// 标题行的「全部折叠」：折叠所有展开的仓库、分组和目录。
+    CollapseAll,
     /// 标题行的「⋯」：弹出同步、储藏、远程仓库和显示方式的菜单。
     More,
     /// 与提交按钮并排的「提交并推送…」：确认后提交并推送。
@@ -539,6 +541,8 @@ pub enum CommitTarget {
     History(HistoryTarget),
     /// 储藏一组的标题：收起或展开。
     Stashes,
+    /// 删除储藏组中的全部条目。
+    StashDropAll,
     /// 第几条储藏（`GitState::stashes` 的下标）那一行：在预览标签里看它的改动。
     Stash(usize),
     /// 正在查看的储藏下面列出的一个文件（`PeekView::files` 的下标）：在预览标签里看它。
@@ -655,8 +659,8 @@ impl CommitSort {
 pub(crate) struct CommitParts {
     /// 标题行（左边是项目和分支的上下文栏，右端是工具按钮）。
     pub header: Rect,
-    /// 标题行右端的「Git 日志」「刷新」「⋯」三个按钮。
-    pub tools: [(Rect, CommitTarget); 3],
+    /// 标题行右端的「Git 日志」「刷新」「全部折叠」「⋯」四个按钮。
+    pub tools: [(Rect, CommitTarget); 4],
     /// 合并、变基等操作暂停时改动列表上方的说明条及其右端的「中止」按钮。
     ///
     /// 没有进行中的操作时为 `None`。
@@ -711,23 +715,24 @@ enum Outcome {
     Last(Option<LastCommit>, PathBuf),
     /// 撤销上一次提交完成：成功或失败的原因、撤销的提交、在哪个仓库里撤销的。
     Undone(Result<(), String>, LastCommit, PathBuf),
-    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的。
-    RolledBack(Result<usize, String>, PathBuf),
+    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的；其中只放弃了勾上的改动的
+    /// 文件，成功后取消勾选。
+    RolledBack(Result<usize, String>, PathBuf, Vec<PathBuf>),
     /// 取回了一条储藏或一个提交改动的文件：请求序号（`peek_request`）、提交号、名字。
     PeekFiles(u64, String, String, peek::PeekFiles),
     /// 写入暂存区的一步操作完成，或者失败的原因；在哪个仓库里进行的。
     Staged(Result<(), String>, PathBuf),
     /// 提交前检查完了新增的内容：其中 TODO、FIXME 的处数，在哪个仓库里检查的。
     TodoChecked(usize, PathBuf),
-    /// 提交前的格式化做完了：改动了几个文件、几个没能格式化，在哪个仓库里进行的。
-    Reformatted(usize, usize, PathBuf),
+    /// 提交前的修复和格式化做完了：改动了几个文件、几个没能整理，做了哪几步，在哪个仓库里进行的。
+    Reformatted(usize, usize, Vec<winc_editor::format::Task>, PathBuf),
     /// 写入其他仓库暂存区的一步操作完成，或者失败的原因。
     OtherStaged(Result<(), String>),
     /// 读到了文件在暂存区中的内容：仓库、文件、发出读取时暂存区的版本、内容（不是文本时为
     /// `None`）。
     IndexText(PathBuf, PathBuf, u64, Option<String>),
-    /// 生成提交信息的结果：生成的编号，以及生成的信息或失败的原因。
-    Generated(u64, Result<String, String>),
+    /// 生成的编号和结果。失败时带有原因，以及是否提示证书设置。
+    Generated(u64, Result<String, (String, bool)>),
     /// 提交历史读取完成。
     History(history::HistoryOutcome),
     /// 准备好了储藏或提交里一个文件的差异：请求序号、标签的标题，或者失败的原因。
@@ -1000,6 +1005,7 @@ impl CommitState {
     /// 清掉选中的文件和多选（换目录时）。
     pub(crate) fn clear_selection(&mut self) {
         self.selected = None;
+        self.other_selected = None;
         self.marked.clear();
         self.anchor = None;
         self.cursor = None;

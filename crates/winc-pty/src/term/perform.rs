@@ -6,8 +6,11 @@ use std::fmt::Write as _;
 
 use vte::{Params, Perform};
 
-use super::{Dcs, Emulator, MAX_LINK_BYTES, Pos};
-use crate::protocol::{Attrs, Color, CommandMark, CursorShape, Event, Marks, Modes, Underline};
+use super::{Dcs, Emulator, MAX_LINK_BYTES, Pos, Redraw};
+use crate::protocol::{
+    Attrs, Color, CommandMark, CursorShape, Event, Marks, Modes, Style, Underline,
+    is_remote_open_path,
+};
 
 /// Kitty 键盘协议支持的标志位，只包含第 1 级「消除歧义」。
 const KEYBOARD_SUPPORTED: u8 = 0b1;
@@ -38,6 +41,11 @@ const MAX_NOTIFICATION: usize = 1024;
 ///
 /// 更长的地址不当作链接，避免为每个地址记录并发送一条事件。
 const MAX_LINK: usize = 2048;
+/// `winc` 命令打开请求的 OSC 内容上限（字节，32 KiB）。
+///
+/// Linux 的 `PATH_MAX` 为 4096 字节，百分号编码后不超过 3 倍，连同其他字段不到 13 KiB；
+/// 超出上限的请求不是集成脚本发出的。
+const MAX_OPEN: usize = 32 << 10;
 
 /// CSI 序列的参数，每个参数只取第一个子参数。
 ///
@@ -394,6 +402,7 @@ impl Perform for Emulator {
                 let body = join(params.get(3..).unwrap_or_default());
                 self.notify(title, body);
             }
+            b"777" if params.get(1) == Some(&&b"winc-open"[..]) => self.shell_open(params),
             b"10" | b"11" | b"12" if params.get(1) == Some(&&b"?"[..]) => {
                 let Some(theme) = self.theme else {
                     return;
@@ -704,37 +713,7 @@ impl Emulator {
 
     /// 当前画笔写成 SGR 参数（DECRQSS 的回答）。
     fn sgr_string(&self) -> String {
-        let pen = self.pen;
-        let mut out = String::from("0");
-        let attrs = pen.attrs;
-        for (bit, code) in [
-            (Attrs::BOLD, 1),
-            (Attrs::DIM, 2),
-            (Attrs::ITALIC, 3),
-            (Attrs::BLINK, 5),
-            (Attrs::INVERSE, 7),
-            (Attrs::HIDDEN, 8),
-            (Attrs::STRIKE, 9),
-        ] {
-            if attrs.has(bit) {
-                let _ = write!(out, ";{code}");
-            }
-        }
-        if attrs.underline() != Underline::None {
-            let _ = write!(out, ";4:{}", attrs.underline() as u16);
-        }
-        for (color, base) in [(pen.fg, 38), (pen.bg, 48), (pen.underline_color, 58)] {
-            match color {
-                Color::Default => {}
-                Color::Indexed(i) => {
-                    let _ = write!(out, ";{base}:5:{i}");
-                }
-                Color::Rgb(r, g, b) => {
-                    let _ = write!(out, ";{base}:2::{r}:{g}:{b}");
-                }
-            }
-        }
-        out
+        sgr_params(&self.pen)
     }
 
     /// 记录一条通知，标题和正文各截到 [`MAX_NOTIFICATION`] 个字符。
@@ -745,6 +724,52 @@ impl Emulator {
             }
         }
         self.events.push(Event::Notify { title, body });
+    }
+
+    /// 记录 `winc` 命令的打开请求（`OSC 777;winc-open;nonce=…;类型;行;列;路径`）。
+    ///
+    /// 随机数、字段或路径不合法的请求不记录：终端中的程序可以输出任意 OSC 序列。
+    fn shell_open(&mut self, params: &[&[u8]]) {
+        let [_, _, nonce, kind, line, col, encoded] = params else {
+            return;
+        };
+        if params.iter().map(|part| part.len()).sum::<usize>() + params.len() - 1 > MAX_OPEN
+            || !self.nonce.as_ref().is_some_and(|expected| {
+                !expected.is_empty() && nonce.strip_prefix(b"nonce=") == Some(expected.as_bytes())
+            })
+        {
+            return;
+        }
+
+        let directory = match *kind {
+            b"file" => false,
+            b"dir" => true,
+            _ => return,
+        };
+        // `parse` 接受前导的 `+`：先限定为十进制数字。
+        let number = |part: &[u8]| {
+            if !part.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(part).ok()?.parse::<u64>().ok()
+        };
+        let (Some(line), Some(col)) = (number(line), number(col)) else {
+            return;
+        };
+        // 目录不带位置；只有列号而没有行号的位置不成立。
+        if (directory && (line != 0 || col != 0)) || (line == 0 && col != 0) {
+            return;
+        }
+
+        let path = percent_decode(encoded);
+        if is_remote_open_path(&path) {
+            self.events.push(Event::Open {
+                path,
+                directory,
+                line,
+                col,
+            });
+        }
     }
 
     fn link_id(&mut self, uri: String) -> u16 {
@@ -793,14 +818,16 @@ impl Emulator {
             }
             _ => return,
         };
-        // `A` 之后可以带 `redraw=1` 或 `redraw=0`，表示 shell 改宽度时是否自行重画整个提示符。
+        // `A` 之后可以带 `redraw=1`、`redraw=last` 或 `redraw=0`，表示 shell 改宽度时自行重画整个
+        // 提示符、只重画最后一行，还是不重画。
         // 没有携带参数时不改动（提示符主题也可能发送 `A`）。命令运行期间收到的 `A` 来自命令的输出
         // （远程 shell、日志文件），不代表本地 shell 会重画。
         if flag == Marks::PROMPT && !self.blocks.running() {
             for param in params.get(2..).unwrap_or_default() {
                 match *param {
-                    b"redraw=1" => self.blocks.redraws_prompt = true,
-                    b"redraw=0" => self.blocks.redraws_prompt = false,
+                    b"redraw=1" => self.blocks.redraw = Redraw::All,
+                    b"redraw=last" => self.blocks.redraw = Redraw::Last,
+                    b"redraw=0" => self.blocks.redraw = Redraw::None,
                     _ => {}
                 }
             }
@@ -840,6 +867,40 @@ fn on_off(on: bool) -> u8 {
 
 /// 解析 SGR 38、48、58 之后的颜色，无法解析时返回 `None`。
 ///
+/// 样式写成 SGR 参数：先复位（`0`），再设置属性和颜色；不含超链接。
+pub(super) fn sgr_params(pen: &Style) -> String {
+    let mut out = String::from("0");
+    let attrs = pen.attrs;
+    for (bit, code) in [
+        (Attrs::BOLD, 1),
+        (Attrs::DIM, 2),
+        (Attrs::ITALIC, 3),
+        (Attrs::BLINK, 5),
+        (Attrs::INVERSE, 7),
+        (Attrs::HIDDEN, 8),
+        (Attrs::STRIKE, 9),
+    ] {
+        if attrs.has(bit) {
+            let _ = write!(out, ";{code}");
+        }
+    }
+    if attrs.underline() != Underline::None {
+        let _ = write!(out, ";4:{}", attrs.underline() as u16);
+    }
+    for (color, base) in [(pen.fg, 38), (pen.bg, 48), (pen.underline_color, 58)] {
+        match color {
+            Color::Default => {}
+            Color::Indexed(i) => {
+                let _ = write!(out, ";{base}:5:{i}");
+            }
+            Color::Rgb(r, g, b) => {
+                let _ = write!(out, ";{base}:2::{r}:{g}:{b}");
+            }
+        }
+    }
+    out
+}
+
 /// 冒号形式（`38:2:r:g:b`、`38:5:n`）的颜色在同一参数的子参数里，分号形式（`38;2;r;g;b`、
 /// `38;5;n`）的颜色从后面的参数里取。
 fn extended_color<'a>(param: &[u16], rest: &mut impl Iterator<Item = &'a [u16]>) -> Option<Color> {

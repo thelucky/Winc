@@ -1,5 +1,6 @@
 //! [`State`] 的测试：多进程读改写、容错读入、徽章颜色、现场与工具选择的记录。
 
+use super::terminal::read_terminal_groups;
 use super::*;
 
 #[test]
@@ -71,7 +72,10 @@ fn an_unreadable_or_damaged_file_is_not_overwritten_with_an_empty_state() {
 
 fn sample() -> State {
     let mut state = State {
+        lsp_approved: vec!["[\"file:///a/%E9%A1%B9%E7%9B%AE\",\"file:///bin/ls\"]".to_owned()],
+        lsp_ignored: vec![PathBuf::from("/a/项目")],
         recent: vec![PathBuf::from("/a/项目"), PathBuf::from("/b")],
+        recent_details: Default::default(),
         recent_files: vec![
             PathBuf::from("/a/项目/main.rs"),
             PathBuf::from("/c/笔记.md"),
@@ -102,18 +106,24 @@ fn sample() -> State {
                     tabs: vec![PathBuf::from("/a/项目"), PathBuf::from("/a/项目/src")],
                     names: vec![String::new(), "服务".into()],
                     shells: vec![String::new(), "/bin/bash".into()],
+                    outputs: vec!["19a2f-3c-0".into(), String::new()],
                     active: 1,
                     open: true,
                     height: 320.0,
                     width: 0.0,
                     maximized: true,
+                    other_open: true,
+                    other_maximized: false,
+                    right: Some(true),
                     groups: vec![
                         TerminalGroup {
+                            other_dock: false,
                             tabs: 1,
                             share: 1.0,
                             editor: None,
                         },
                         TerminalGroup {
+                            other_dock: true,
                             tabs: 1,
                             share: 0.5,
                             editor: None,
@@ -121,6 +131,8 @@ fn sample() -> State {
                     ],
                 }),
                 run: Some("后端".into()),
+                run_folder: Some(PathBuf::from("/tmp/extra")),
+                python: Some(PathBuf::from("/项目/.venv/bin/python")),
                 folders: vec![PathBuf::from("/tmp/extra"), PathBuf::from("/tmp/另一个")],
                 name: Some("后端组".into()),
                 project: Some(PathBuf::from("/a/team.winc-project")),
@@ -157,6 +169,7 @@ fn sample() -> State {
                         },
                     ],
                     focused: 1,
+                    expanded: true,
                 }),
                 repositories: SessionRepositories::default(),
             },
@@ -169,6 +182,8 @@ fn sample() -> State {
                 folds: Vec::new(),
                 terminal: None,
                 run: None,
+                run_folder: None,
+                python: None,
                 folders: Vec::new(),
                 name: None,
                 project: None,
@@ -186,11 +201,17 @@ fn sample() -> State {
             },
         ],
         last: Some(PathBuf::from("/a/项目")),
+        standalone: Some(Session {
+            tabs: vec![Tab::File(PathBuf::from("/c/笔记.md"))],
+            active: Some(0),
+            ..Session::default()
+        }),
         others: vec![PathBuf::from("/b")],
         commit_tree: true,
         commit_sort: "status".into(),
         commit_all_repositories: Some(true),
         log_branches: Some(false),
+        log_details: Some(false),
         log_files_tree: Some(false),
         diff_files_tree: Some(true),
         search_tree: true,
@@ -198,6 +219,7 @@ fn sample() -> State {
         commit_messages: vec!["修复登录\n\n说明".into(), "first".into()],
         commit_check_todo: true,
         commit_reformat: true,
+        commit_fix: true,
         sign_off_repos: vec![PathBuf::from("/a/项目")],
         pdf_thumbnails_hidden: true,
         markdown_toc_pinned: true,
@@ -263,6 +285,7 @@ fn a_single_editor_terminal_round_trips_with_a_closed_panel() {
             names: vec!["server".into()],
             shells: vec!["/bin/sh".into()],
             groups: vec![TerminalGroup {
+                other_dock: false,
                 tabs: 1,
                 share: 0.75,
                 editor: Some(TerminalEditor {
@@ -312,26 +335,31 @@ fn mixed_terminal_order_and_terminal_only_panes_round_trip() {
                 },
             ],
             focused: 1,
+            expanded: false,
         }),
         terminal: Some(TerminalSession {
             tabs: vec![PathBuf::from("/mixed"); 5],
             groups: vec![
                 TerminalGroup {
+                    other_dock: false,
                     tabs: 1,
                     share: 1.0,
                     editor: placement(0, 3, false),
                 },
                 TerminalGroup {
+                    other_dock: false,
                     tabs: 2,
                     share: 0.5,
                     editor: placement(1, 0, true),
                 },
                 TerminalGroup {
+                    other_dock: false,
                     tabs: 1,
                     share: 0.75,
                     editor: placement(0, 1, true),
                 },
                 TerminalGroup {
+                    other_dock: false,
                     tabs: 1,
                     share: 1.25,
                     editor: placement(0, 2, false),
@@ -342,6 +370,18 @@ fn mixed_terminal_order_and_terminal_only_panes_round_trip() {
         ..Session::default()
     });
     assert_eq!(State::parse(&state.to_json()), state);
+}
+
+/// 终端输出的保存文件名只认字母、数字和 `-`，各现场中保存的文件名都列出来。
+#[test]
+fn terminal_outputs_are_plain_names() {
+    let state = State::parse(
+        r#"{"session":{"folder":"/p","files":[],"terminal":{
+            "tabs":["/p","/p","/p"],"outputs":["../x","","19a2f-3c-0"]
+        }}}"#,
+    );
+    let outputs: Vec<_> = state.terminal_outputs().collect();
+    assert_eq!(outputs, ["19a2f-3c-0"]);
 }
 
 #[test]
@@ -392,14 +432,29 @@ fn editor_placement_is_optional_and_bad_placement_keeps_the_shells() {
 }
 
 #[test]
+fn the_expanded_pane_is_written_only_when_on_and_read_as_off_when_missing() {
+    let earlier = r#"{"tree":{"split":"row","share":0.5,"first":{"pane":0},"second":{"pane":1}},
+        "panes":[{"tabs":[0]},{"tabs":[1]}],"focused":1}"#;
+    let mut panes = read_panes(&Json::parse(earlier).unwrap()).unwrap();
+    assert!(!panes.expanded);
+    assert!(panes_json(&panes).get("expanded").is_none());
+    panes.expanded = true;
+    let json = panes_json(&panes);
+    assert_eq!(json.get("expanded"), Some(&Json::Bool(true)));
+    assert_eq!(read_panes(&json), Some(panes));
+}
+
+#[test]
 fn legacy_terminal_groups_keep_their_original_json_shape() {
     let groups = [
         TerminalGroup {
+            other_dock: false,
             tabs: 1,
             share: 1.0,
             editor: None,
         },
         TerminalGroup {
+            other_dock: false,
             tabs: 2,
             share: 0.5,
             editor: None,
@@ -434,7 +489,9 @@ fn preview_modes_are_read_per_kind() {
     assert_eq!(
         modes(r#"{"previewMode": "split"}"#),
         [
+            pair("latex", "split"),
             pair("markdown", "split"),
+            pair("mermaid", "split"),
             pair("svg", "split"),
             pair("table", "split")
         ]
@@ -592,11 +649,19 @@ fn recent_list_moves_to_front_and_is_capped() {
 fn recent_files_move_to_front_and_are_capped() {
     let mut state = State::default();
     for i in 0..MAX_RECENT_FILES + 5 {
-        state.remember_file(Path::new(&format!("/f{i}.rs")));
+        state.remember_file(Path::new(&format!("/f{i}.rs")), i as u64 + 1);
     }
-    state.remember_file(Path::new("/f10.rs"));
+    let newest = MAX_RECENT_FILES as u64 + 5;
+    state.remember_file(Path::new("/f10.rs"), newest + 2);
     assert_eq!(state.recent_files.len(), MAX_RECENT_FILES);
     assert_eq!(state.recent_files[0], Path::new("/f10.rs"));
+    // 另一个窗口稍后送到的较早记录按时间排入，不排到最前面，也不改动更晚的记录。
+    state.remember_file(Path::new("/late.rs"), newest + 1);
+    state.remember_file(Path::new("/f10.rs"), 1);
+    assert_eq!(
+        state.recent_files[..2],
+        [Path::new("/f10.rs"), Path::new("/late.rs")]
+    );
     assert_eq!(
         state
             .recent_files
@@ -607,6 +672,44 @@ fn recent_files_move_to_front_and_are_capped() {
     );
     state.forget_file(Path::new("/f10.rs"));
     assert!(!state.recent_files.iter().any(|p| p.ends_with("f10.rs")));
+}
+
+#[test]
+fn recent_times_and_names_round_trip_and_outlive_clearing() {
+    let (plain, group, file) = (Path::new("/p"), Path::new("/g"), Path::new("/p/a.rs"));
+    let moved = Path::new("/q");
+    // 旧版本写入的记录没有打开时间，排在有时间的记录之后。
+    let mut state = State::parse(r#"{"recentFiles": ["/old.rs"]}"#);
+    state.set_session(Session {
+        folder: group.to_path_buf(),
+        folders: vec![PathBuf::from("/x")],
+        ..Session::default()
+    });
+    state.remember_recent_folder(group, 10);
+    state.remember_recent_folder(plain, 11);
+    state.remember_file(file, 12);
+    state.set_recent_alias(plain, "  笔记  ");
+    state.set_recent_alias(group, "组");
+    state.rename_folder(plain, moved);
+    let text = state.to_json();
+    let mut state = State::parse(&text);
+    assert_eq!(state.to_json(), text);
+    assert_eq!(state.recent_files, [file, Path::new("/old.rs")]);
+    assert_eq!(state.recent_opened(moved, true), Some(11));
+    assert_eq!(state.recent_opened(Path::new("/old.rs"), false), None);
+    assert_eq!(state.recent_alias(moved), Some("笔记"));
+    // 目录组的名字记在现场中，旧版本也能读到。
+    assert_eq!(
+        state.session_for(group).unwrap().name.as_deref(),
+        Some("组")
+    );
+
+    // 清空只移除记录：有现场的目录保留名字，其余的随记录丢弃。
+    state.clear_recent();
+    assert!(state.recent.is_empty() && state.recent_files.is_empty());
+    assert_eq!(state.recent_alias(group), Some("组"));
+    assert_eq!(state.recent_alias(moved), None);
+    assert!(!state.to_json().contains("recentFolderOpened"));
 }
 
 #[test]
@@ -674,6 +777,8 @@ fn sessions_are_kept_per_folder() {
         folds: Vec::new(),
         terminal: None,
         run: None,
+        run_folder: None,
+        python: None,
         folders: Vec::new(),
         name: None,
         project: None,

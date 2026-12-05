@@ -158,6 +158,13 @@ pub fn server(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rec
     draw(frame, Icon::Server, center, FRAME, RING_STROKE, color, clip);
 }
 
+/// 绘制「语言服务器」图标，约 15×15：圆角芯片外框，中间一个圆角小方框，四边各伸出两根引脚。
+///
+/// 用于设置的分类栏与首次设置页的语言服务器项。
+pub fn language_server(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::Cpu, center, FRAME, RING_STROKE, color, clip);
+}
+
 /// 绘制「模块」图标，13×13：四个圆角小方块排成两行两列，表示可以拼装的部件。
 ///
 /// 用于设置的分类栏。
@@ -214,7 +221,20 @@ pub fn gear(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect)
 
 /// 运行（三角形），约 9×11。
 pub fn play(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    draw(frame, Icon::Play, center, 13.0, RING_STROKE, color, clip);
+    play_scaled(frame, center, 1.0, color, clip);
+}
+
+/// 同 [`play`]，图形按比例 `k` 缩放，线宽不变；出现、消失的动画中 `k` 逐渐变化。
+pub fn play_scaled(frame: &mut Frame<'_>, center: (f32, f32), k: f32, color: Color, clip: Rect) {
+    draw(
+        frame,
+        Icon::Play,
+        center,
+        13.0 * k,
+        RING_STROKE,
+        color,
+        clip,
+    );
 }
 
 /// 停止（方形），10×10。

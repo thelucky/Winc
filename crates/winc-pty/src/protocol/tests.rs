@@ -50,6 +50,8 @@ fn to_helper() -> Vec<ToHelper> {
             size,
             integration: Some(b"/Users/a/Library/Application Support/winc/shell".to_vec()),
             banner: Vec::new(),
+            replay: b"\x1b[0;1mok\x1b[0m\r\n".to_vec(),
+            record: Some("/tmp/记录/1".into()),
         },
         ToHelper::Spawn {
             tab: 8,
@@ -62,6 +64,8 @@ fn to_helper() -> Vec<ToHelper> {
             size,
             integration: None,
             banner: b"\x1b[2m> run\x1b[0m\r\n".to_vec(),
+            replay: Vec::new(),
+            record: None,
         },
         ToHelper::Input {
             tab: 1,
@@ -77,6 +81,11 @@ fn to_helper() -> Vec<ToHelper> {
             end: (1 << 40) + 50,
         },
         ToHelper::Clear { tab: 3 },
+        ToHelper::Record { tab: 4, save: true },
+        ToHelper::Record {
+            tab: 4,
+            save: false,
+        },
         ToHelper::Close { tab: 4 },
         ToHelper::Stop { tab: 4 },
         ToHelper::Theme(Theme {
@@ -189,6 +198,24 @@ fn from_helper() -> Vec<FromHelper> {
         FromHelper::Event {
             tab: 1,
             event: Event::Command(CommandMark::Output),
+        },
+        FromHelper::Event {
+            tab: 2,
+            event: Event::Open {
+                path: b"/srv/\xff.rs".to_vec(),
+                directory: false,
+                line: 1 << 40,
+                col: 5,
+            },
+        },
+        FromHelper::Event {
+            tab: 3,
+            event: Event::Open {
+                path: b"/srv/src".to_vec(),
+                directory: true,
+                line: 0,
+                col: 0,
+            },
         },
         FromHelper::Process {
             tab: 1,

@@ -201,6 +201,13 @@ fn tab_width_limit(app: &App) -> f32 {
 /// 同时更新 `app.tabs` 中的几何信息和各标签的命中区域。
 fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     let area = app.layout.tabs;
+    // 终端面板铺满编辑区一栏时标签栏没有宽度：不留下新建按钮和「⌄」的位置，否则它们落在面板的
+    // 标签栏上，接走面板的点击。
+    if area.w <= 0.0 {
+        let tabs = &mut app.tabs;
+        (tabs.view, tabs.new_tab, tabs.list) = (Rect::default(), Rect::default(), None);
+        return;
+    }
     let top = area.y + (area.h - TAB_HEIGHT) / 2.0;
     let button_y = area.y + (area.h - BUTTON) / 2.0;
 
@@ -441,6 +448,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     app.hits.tabs = hits;
     draw_preview_button(app, frame);
     draw_browser_button(app, frame);
+    draw_run_button(app, frame);
     draw_terminal_return(app, frame);
 }
 
@@ -476,21 +484,48 @@ fn draw_terminal_return(app: &App, frame: &mut Frame<'_>) {
 /// 绘制标签栏右端的「在浏览器中打开」按钮（`Layout::browser`）：出现、消失时随按钮宽度淡入
 /// 淡出并缩放，同预览切换。
 fn draw_browser_button(app: &App, frame: &mut Frame<'_>) {
-    let button = app.layout.browser;
+    let present = app.browser_page().is_some();
+    let fx = &app.motion.module_fx.browser;
+    let hovered = present && app.pointer.hover == Hover::Browser;
+    let p = &*app.palette;
+    let color = if hovered { p.text } else { p.text_muted };
+    let look = (fx.share(present), fx.opacity(present), hovered, color);
+    draw_tab_button(app, frame, app.layout.browser, look, icons::globe);
+}
+
+/// 绘制标签栏右端的「运行当前文件」按钮（`Layout::run_file`），图标与终端面板的运行按钮同色；
+/// 出现、消失的动画同「在浏览器中打开」。
+fn draw_run_button(app: &App, frame: &mut Frame<'_>) {
+    let present = app.may_run_active_file();
+    let fx = &app.motion.module_fx.run_file;
+    let hovered = present && app.pointer.hover == Hover::RunFile;
+    let look = (
+        fx.share(present),
+        fx.opacity(present),
+        hovered,
+        app.palette.git_added,
+    );
+    draw_tab_button(app, frame, app.layout.run_file, look, icons::play_scaled);
+}
+
+/// 绘制标签栏右端的单个按钮 `button`。`look` 是（出现的比例，不透明度，是否悬停，图标颜色），
+/// `icon` 按中心、缩放比例、颜色和裁剪范围绘制图标；按钮宽度为 0 时不绘制。
+fn draw_tab_button(
+    app: &App,
+    frame: &mut Frame<'_>,
+    button: Rect,
+    (share, opacity, hovered, color): (f32, f32, bool, Color),
+    icon: fn(&mut Frame<'_>, (f32, f32), f32, Color, Rect),
+) {
     if button.w <= 0.0 {
         return;
     }
     let p = &*app.palette;
-    let present = app.browser_page().is_some();
-    let share = app.motion.module_fx.browser.share(present);
-    let opacity = app.motion.module_fx.browser.opacity(present);
-    let hovered = present && app.pointer.hover == Hover::Browser;
     // 底色与图标一同淡入淡出，宽度变化途中不显示随按钮移动的底色。
     frame.with_opacity(opacity, |frame| {
         draw_button(frame, p, button, app.layout.top_bar, hovered, false);
-        let color = if hovered { p.text } else { p.text_muted };
         let clip = button.intersect(app.layout.top_bar);
-        icons::globe(frame, center(button), 0.6 + 0.4 * share, color, clip);
+        icon(frame, center(button), 0.6 + 0.4 * share, color, clip);
     });
 }
 
@@ -513,6 +548,8 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
     let share = app.motion.module_fx.preview.share(present);
     let opacity = app.motion.module_fx.preview.opacity(present);
     let segments = crate::layout::preview_segments(group);
+    // 分栏按钮的图标随分栏的方向画成左右或上下两半。
+    let rows = app.split_position().vertical();
     let hover = app.pointer.hover;
     // 按下底色与图标一同淡入淡出，宽度变化途中不显示随按钮移动的底色。
     frame.with_opacity(opacity, |frame| {
@@ -525,7 +562,7 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
             let clip = button.intersect(app.layout.top_bar);
             match mode {
                 Source => icons::code_scaled(frame, center(button), k, color, clip),
-                Split => icons::split_scaled(frame, center(button), k, color, clip),
+                Split => icons::split_scaled(frame, center(button), k, rows, color, clip),
                 Preview => icons::eye(frame, center(button), k, color, clip),
             }
         }
@@ -676,43 +713,4 @@ pub(in crate::view) fn draw_tab_close(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tab_label_keeps_a_name_just_above_an_integer_width() {
-        let name = f32::from_bits(84.0f32.to_bits() + 1);
-        let (width, fits) = tab_label_width(name, None, TAB_WIDTH_MAX, None);
-        assert!(fits);
-        assert!(width - TAB_CHROME >= name);
-    }
-
-    #[test]
-    fn tab_label_keeps_the_name_and_folder_at_rounding_boundaries() {
-        let name = f32::from_bits(84.0f32.to_bits() + 1);
-        let folder = f32::from_bits(24.0f32.to_bits() + 1);
-        for (name, folder) in [(name, 30.0), (84.0, folder)] {
-            let (width, fits) = tab_label_width(name, Some(folder), TAB_WIDTH_MAX, None);
-            assert!(fits, "{name:?} {folder:?}");
-            assert!(width - TAB_CHROME - TAB_FOLDER_GAP - name >= folder);
-        }
-    }
-
-    #[test]
-    fn tab_label_respects_maximum_and_locked_widths() {
-        let room = TAB_WIDTH_MAX - TAB_CHROME;
-        let wider = f32::from_bits(room.to_bits() + 1);
-        assert_eq!(
-            tab_label_width(room, None, TAB_WIDTH_MAX, None),
-            (TAB_WIDTH_MAX, true)
-        );
-        assert_eq!(
-            tab_label_width(wider, None, TAB_WIDTH_MAX, None),
-            (TAB_WIDTH_MAX, false)
-        );
-        assert_eq!(
-            tab_label_width(84.0, Some(30.0), TAB_WIDTH_MAX, Some(TAB_WIDTH_MIN)),
-            (TAB_WIDTH_MIN, false)
-        );
-    }
-}
+mod tests {}

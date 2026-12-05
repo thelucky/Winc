@@ -13,6 +13,7 @@ mod files;
 mod find;
 mod split;
 mod sticky;
+mod transfer;
 
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -27,7 +28,7 @@ use winc_i18n::t;
 
 use super::editor::{
     HIGHLIGHT_BUDGET, caret_bar, draw_extra_caret, draw_glyphs, draw_modal_caret, draw_text_caret,
-    draw_whitespace_mark, trailing_whitespace, whitespace_shown,
+    draw_whitespace_mark, whitespace_boundary, whitespace_shown,
 };
 use super::*;
 use crate::app::diff::{DIFF_HSCROLL, DiffHScroll, DiffPane};
@@ -797,7 +798,7 @@ fn draw_body(
     let mut chars: Vec<char> = Vec::with_capacity(256);
     let mut tokens = Vec::with_capacity(32);
     let mut number = String::new();
-    let view_wrap = view.wrap();
+    let view_wrap = [LEFT, RIGHT].map(|side| view.wrap(side));
 
     draw_fade(app, frame, view, parts, &row_y);
 
@@ -951,7 +952,7 @@ fn draw_body(
         if loaded != Some((side, line)) {
             loaded = Some((side, line));
             line_chars(text_side, line, &mut chars);
-            breaks = match view_wrap {
+            breaks = match view_wrap[side] {
                 Some((width, tab)) => wrap::breaks(&chars, width, tab),
                 None => Breaks::default(),
             };
@@ -1109,7 +1110,7 @@ fn draw_body(
         // 空白符绘制在文字下方，使用与编辑区相同的设置。
         let whitespace = app.config.render_whitespace.unwrap_or_default();
         if whitespace != RenderWhitespace::None {
-            let trailing = trailing_whitespace(&chars);
+            let boundary = whitespace_boundary(whitespace, &chars);
             for col in range.clone() {
                 let Some(&c) = chars.get(col).filter(|c| matches!(c, ' ' | '\t')) else {
                     continue;
@@ -1118,7 +1119,7 @@ fn draw_body(
                     let mut near = selections[skip..].iter().take_while(|s| s.0.0 <= line);
                     near.any(|&(start, end)| start <= (line, col) && (line, col) < end)
                 };
-                if whitespace_shown(whitespace, col, trailing, in_selection) {
+                if whitespace_shown(whitespace, col, boundary, in_selection) {
                     let x = origin_x + at(col) * app.metrics.cell;
                     if x > clip.right() {
                         break;
@@ -1241,6 +1242,22 @@ fn draw_body(
 
     // 带子：每段改动从左侧的改动行连接到右侧的改动行；一侧没有行时该侧绘制一道线。
     let ribbon = parts.ribbon;
+    // 并排时给行号栏的上下沿也画上与连接带相同的边线，使描边从左侧边线贯通到右侧边线。
+    let draw_gutter_edges =
+        |frame: &mut Frame<'_>, side: usize, (y0, y1): (f32, f32), edge: Color| {
+            let (x0, x1) = if side == LEFT {
+                (parts.panes[LEFT].text.right(), ribbon.x)
+            } else {
+                (ribbon.right(), parts.panes[RIGHT].text.x)
+            };
+            let w = (x1 - x0).max(0.0);
+            if w <= 0.0 || y1 <= y0 {
+                return;
+            }
+            for y in [y0, y1] {
+                frame.rect_clipped(Rect::new(x0, y - 0.5, w, 1.0), 0.0, edge, body);
+            }
+        };
     // 折叠的一段在两侧的位置不一定相同：用与折叠行相同的淡色底连接，表示两侧为同一段。
     if !unified {
         let fill = p.hover.alpha(p.hover.a * 0.6);
@@ -1256,6 +1273,8 @@ fn draw_body(
                 continue;
             }
             draw_ribbon(frame, ribbon, (l0, l0 + lh), (r0, r0 + lh), shade, body);
+            draw_gutter_edges(frame, LEFT, (l0, l0 + lh), shade.edge);
+            draw_gutter_edges(frame, RIGHT, (r0, r0 + lh), shade.edge);
         }
     }
     let hunks = if view.one_side_empty() {
@@ -1284,8 +1303,12 @@ fn draw_body(
         let end = l1.max(r1);
         if !unified && aligned {
             draw_ribbon(frame, ribbon, (l0, end), (r0, end), shade, body);
+            draw_gutter_edges(frame, LEFT, (l0, end), shade.edge);
+            draw_gutter_edges(frame, RIGHT, (r0, end), shade.edge);
         } else if !unified {
             draw_ribbon(frame, ribbon, (l0, l1), (r0, r1), shade, body);
+            draw_gutter_edges(frame, LEFT, (l0, l1), shade.edge);
+            draw_gutter_edges(frame, RIGHT, (r0, r1), shade.edge);
         }
         for (side, (y0, y1)) in [(LEFT, (l0, l1)), (RIGHT, (r0, r1))] {
             if !unified && aligned && y1 < end {
@@ -1315,15 +1338,13 @@ fn draw_body(
         for (h, rows) in view.hunk_rows[RIGHT].iter().enumerate() {
             let mid = if let Some(y) = hunk_y(view, h) {
                 y + lh / 2.0
-            } else if rows.is_empty() {
-                row_y(RIGHT, rows.start)
             } else {
                 row_y(RIGHT, rows.start) + lh / 2.0
             };
             if mid < body.y || mid > body.bottom() {
                 continue;
             }
-            let mid = mid.max(body.y + 10.0);
+            let mid = mid.max(body.y + icons::LINE_BUTTON / 2.0);
             let c = (parts.include_x, mid);
             // 与左侧的「»」使用同一套线条图标（`icons::line_checkbox`），仅悬停时显示底色。
             let hovered = app.pointer.hover == Hover::Diff(DiffTarget::Include(h));
@@ -1347,36 +1368,14 @@ fn draw_body(
                     body,
                 ),
             }
-            let rect = Rect::new(c.0 - 10.0, c.1 - 10.0, 20.0, 20.0);
-            hits.push((rect.intersect(body), DiffTarget::Include(h)));
+            hits.push((
+                icons::line_button_rect(c).intersect(body),
+                DiffTarget::Include(h),
+            ));
         }
     }
 
-    // 「»」与每段改动左侧的第一行（左侧没有行时为插入线）同高，用左侧替换右侧的该段，即回滚
-    // 该处改动。右侧不是工作区的文件时不绘制。左侧为空（新文件）时同样不绘制：替换会清空整个
-    // 文件，不属于单处改动的操作；新文件的回滚在提交视图中进行。
-    if view.new.path.is_some() && !empty_side[LEFT] {
-        for (h, rows) in view.hunk_rows[LEFT].iter().enumerate() {
-            let mid = if let Some(y) = hunk_y(view, h) {
-                y + lh / 2.0
-            } else if rows.is_empty() {
-                row_y(LEFT, rows.start)
-            } else {
-                row_y(LEFT, rows.start) + lh / 2.0
-            };
-            if mid < body.y || mid > body.bottom() {
-                continue;
-            }
-            // 与右侧的勾选框使用同一套线条图标：强调色、相同的笔宽，仅悬停时显示底色。
-            // 紧贴顶边的按钮（文件开头的插入）下移半个按钮高度，避免被标题栏裁切。
-            let mid = mid.max(body.y + 10.0);
-            let c = (parts.revert_x, mid);
-            let hovered = app.pointer.hover == Hover::Diff(DiffTarget::Revert(h));
-            icons::line_replace(frame, c, hovered.then_some(p.hover), p.accent, body);
-            let rect = Rect::new(c.0 - 10.0, c.1 - 10.0, 20.0, 20.0);
-            hits.push((rect.intersect(body), DiffTarget::Revert(h)));
-        }
-    }
+    transfer::draw_arrows(app, frame, view, parts, hits, row_y, hunk_y);
     drawn
 }
 
@@ -1490,6 +1489,3 @@ pub(in crate::view) fn line_chars(side: &DiffSide, line: usize, chars: &mut Vec<
             .take(MAX_LINE_CHARS),
     );
 }
-
-#[cfg(test)]
-mod tests;

@@ -699,16 +699,19 @@ impl App {
             Some(winc_editor::Reading::Ready(text)) => Some(Arc::clone(text)),
             _ => None,
         };
-        let latex = doc.preview_kind() == Some(PreviewKind::Latex);
+        let kind = doc.preview_kind();
         let edited = reading.is_none();
         md.pending = Some(revision);
         let (sender, proxy) = (md.sender.clone(), self.link.proxy.clone());
         winc_editor::background::spawn(move || {
             let started = std::time::Instant::now();
             let text = reading.map_or_else(|| rope.to_string(), |text| text.to_string());
-            let (parsed, lines) = if latex {
+            let (parsed, lines) = if kind == Some(PreviewKind::Latex) {
                 let converted = winc_preview::latex::to_markdown(&text);
                 (markdown::parse(&converted.markdown), Some(converted.map))
+            } else if kind == Some(PreviewKind::Mermaid) {
+                let fenced = winc_preview::markdown::mermaid::to_markdown(&text);
+                (markdown::parse(&fenced), None)
             } else if edited {
                 // 块之间多出的空行显示为空段落，与可编辑的预览在界面线程上的解析一致。
                 (markdown::parse(&text).with_blank_lines(&text), None)
@@ -886,10 +889,8 @@ impl App {
     /// 目标同为 Markdown 时沿用当前的显示方式（分栏或只看预览）；`其他.md#标题` 在排版完成后
     /// 滚动到该标题。
     fn open_markdown_file(&mut self, path: &Path, url: &str) {
-        let mode = self
-            .editor
-            .active()
-            .map(winc_editor::Document::preview_mode);
+        let source = self.editor.active().map(|d| (d.id, d.preview_mode()));
+        let count = self.editor.documents.len();
         let anchor = url
             .split_once('#')
             .map(|(_, anchor)| anchor.to_owned())
@@ -899,7 +900,7 @@ impl App {
                 return;
             };
             let id = doc.id;
-            if let Some(mode) = mode
+            if let Some((_, mode)) = source
                 && doc.can_preview()
                 && doc.preview_mode() == PreviewMode::Source
             {
@@ -911,6 +912,12 @@ impl App {
                 None => {}
             }
         });
+        // 标签立即出现；不等待读取完成，避免快速关闭时丢失来源。
+        if self.editor.documents.len() > count
+            && let Some((id, _)) = source
+        {
+            self.editor.set_tab_opener(id);
+        }
     }
 
     /// 键盘焦点在预览上时（只看预览，或分栏时点击了预览）按键滚动预览，返回是否处理了该键。
@@ -1141,7 +1148,7 @@ impl App {
         self.place_caret_at_source(source);
     }
 
-    /// 处理预览上不在链接上的右键点击，返回是否点在预览上。
+    /// 处理预览上的右键点击，返回是否弹出预览菜单。
     ///
     /// 预览获得焦点，点击位置在选区外时取消选区。可编辑的预览中改为将文档的光标移到该处
     /// （点在文档的选区内时不移动）。
@@ -1149,9 +1156,10 @@ impl App {
         let pictures = &self.hits.markdown_pictures;
         let picture = (pictures.iter().rev()).find(|(r, _)| r.contains(x, y));
         self.preview.markdown.menu_picture = picture.map(|(_, path)| path.clone());
-        // 链接上的右键点击不在此处理，包在链接中的图片除外。
-        let on_link = self.markdown_link_at(x, y).is_some() && picture.is_none();
-        if !self.preview.markdown.area.contains(x, y) || on_link {
+        let on_control = self
+            .markdown_link_at(x, y)
+            .is_some_and(|i| self.markdown_link_is_control(i));
+        if !self.preview.markdown.area.contains(x, y) || (on_control && picture.is_none()) {
             return false;
         }
         self.focus = crate::app::Focus::Editor;
@@ -1304,6 +1312,8 @@ impl App {
     /// 排版时为 `None`。切换为只看预览时，记录在排版完成后对齐一次（见
     /// [`App::align_markdown_once`]）；光标所在的块在预览上开始编辑后才显示原文。
     pub(in crate::app) fn leave_markdown_mode(&mut self, mode: PreviewMode) -> Option<f32> {
+        // 编辑区与预览的光标位置不能互相比较：换了显示方式时直接出现在新位置，不滑过去。
+        self.caret_hidden();
         let doc = self.editor.active()?;
         let old = doc.preview_mode();
         self.preview.markdown.followed = None;

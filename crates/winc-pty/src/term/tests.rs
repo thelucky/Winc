@@ -365,6 +365,20 @@ fn reflow_follows_soft_wraps_and_the_cursor() {
 }
 
 #[test]
+fn a_resize_keeps_content_above_a_hidden_cursor_on_screen() {
+    for cols in [20, 8] {
+        let mut t = term(20, 12);
+        feed(&mut t, "previous\r\nstatus\x1b7\x1b[?25l\x1b[999B\r");
+        t.resize(size(cols, 4));
+        assert_eq!(t.screen_text(), "previous\nstatus");
+        assert_eq!(t.cursor(), (3, 0));
+        assert!(history_text(&t).is_empty());
+        feed(&mut t, "\x1b8");
+        assert_eq!(t.cursor(), (1, 6));
+    }
+}
+
+#[test]
 fn a_cursor_waiting_to_wrap_keeps_waiting_through_a_resize() {
     // 写满一行、光标等着折行时改尺寸：下一个字接在后面，不盖掉最后一个字。
     for (cols, rows, want) in [
@@ -448,6 +462,55 @@ fn shrinking_pushes_rows_into_the_history_and_growing_pulls_them_back() {
     t.resize(size(10, 2));
     assert_eq!(t.screen_text(), "$");
     assert!(history_text(&t).is_empty());
+}
+
+#[test]
+fn conpty_repaint_cannot_overwrite_scrollback_after_resize() {
+    for cols in [10, 8] {
+        let mut t = term(10, 3);
+        feed(&mut t, "1\r\n2\r\n3\r\n4\r\n$ ");
+
+        t.resize_keeping_history(size(cols, 6));
+        assert_eq!(history_text(&t), ["1", "2"]);
+        feed(&mut t, "\x1b[H3\x1b[K\r\n4\x1b[K\r\n$ \x1b[K");
+        t.resize_keeping_history(size(10, 3));
+
+        assert_eq!(history_text(&t), ["1", "2"]);
+        assert_eq!(t.screen_text(), "3\n4\n$");
+    }
+}
+
+#[test]
+fn resizing_conpty_keeps_the_scrolled_part_of_a_wrapped_line() {
+    let mut t = term(5, 2);
+    feed(&mut t, "abc  FGHIJKLM");
+
+    for (cols, history, screen) in [
+        (8, &["abc  "][..], "FGHIJKLM"),
+        (4, &["abc ", " "][..], "FGHI\nJKLM"),
+        (10, &["abc  "][..], "FGHIJKLM"),
+    ] {
+        t.resize_keeping_history(size(cols, 6));
+        let (_, lines) = t.history(0, u64::MAX);
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            history
+        );
+        assert!(lines.iter().all(|line| line.wrapped));
+        assert_eq!(t.screen_text(), screen);
+    }
+}
+
+#[test]
+fn conpty_preserves_the_primary_screen_during_temporary_alternate_resizes() {
+    let mut t = term(10, 5);
+    feed(&mut t, "old\r\n1\r\n2\r\n3\r\n4\r\n$ \x1b[?1049h");
+    t.resize_keeping_history(size(8, 2));
+    t.resize_keeping_history(size(10, 5));
+    feed(&mut t, "\x1b[?1049lX");
+
+    assert_eq!(history_text(&t), ["old"]);
+    assert_eq!(t.screen_text(), "1\n2\n3\n4\n$ X");
 }
 
 #[test]

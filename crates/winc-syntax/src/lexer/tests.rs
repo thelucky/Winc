@@ -6,15 +6,25 @@ use crate::lang::detect;
 mod astro;
 mod http;
 mod log;
+mod matlab;
 mod nix;
 mod template;
 
 fn lex(file: &str, line: &str, state: LineState) -> (Vec<(String, TokenKind)>, LineState) {
+    lex_as(detect(file), line, state)
+}
+
+/// 同 [`lex`]，直接指定语言（没有对应文件名的语言用）。
+fn lex_as(
+    language: &Language,
+    line: &str,
+    state: LineState,
+) -> (Vec<(String, TokenKind)>, LineState) {
     let chars: Vec<char> = line.chars().collect();
     let mut tokens = Vec::new();
-    let next = highlight_line(detect(file), &chars, state, &mut tokens);
+    let next = highlight_line(language, &chars, state, &mut tokens);
     assert_eq!(
-        scan_line(detect(file), line, state),
+        scan_line(language, line, state),
         next,
         "只推算状态时结果应一致"
     );
@@ -673,15 +683,18 @@ fn shell_heredocs() {
     }
 }
 
-// 行首的目标名是键，`$(…)`、`$@` 等引用是变量，`$(shell …)` 只把函数名按函数着色。
+// 目标名单独着色，配方中只识别 Make 展开式和命令前缀。
 #[test]
 fn makefile_targets_variables_and_directives() {
     let (tokens, _) = lex("Makefile", "all: $(OUT) build", LineState::Normal);
     assert_eq!(
         tokens,
         vec![
-            ("all".into(), TokenKind::Property),
-            ("$(OUT)".into(), TokenKind::Variable),
+            ("all".into(), TokenKind::Function),
+            (":".into(), TokenKind::Separator),
+            ("$(".into(), TokenKind::Interpolation),
+            ("OUT".into(), TokenKind::Variable),
+            (")".into(), TokenKind::Interpolation),
         ]
     );
     let (tokens, _) = lex(
@@ -692,19 +705,25 @@ fn makefile_targets_variables_and_directives() {
     assert_eq!(
         tokens,
         vec![
-            ("$(CC)".into(), TokenKind::Variable),
+            ("$(".into(), TokenKind::Interpolation),
+            ("CC".into(), TokenKind::Variable),
+            (")".into(), TokenKind::Interpolation),
             ("$@".into(), TokenKind::Variable),
             ("$^".into(), TokenKind::Variable),
-            ("$(SRC:.c=.o)".into(), TokenKind::Variable),
-            ("$$HOME".into(), TokenKind::Variable),
+            ("$(".into(), TokenKind::Interpolation),
+            ("SRC:.c=.o".into(), TokenKind::Variable),
+            (")".into(), TokenKind::Interpolation),
+            ("$$".into(), TokenKind::Variable),
         ]
     );
     let (tokens, _) = lex("Makefile", "FILES := $(shell ls)", LineState::Normal);
-    assert_eq!(tokens, vec![("$(shell".into(), TokenKind::Function)]);
+    assert!(tokens.contains(&("shell".into(), TokenKind::Function)));
+    assert!(tokens.iter().all(|(text, _)| text != "ls"));
     let (tokens, _) = lex("Makefile", "ifeq ($(OS),Darwin)", LineState::Normal);
     assert_eq!(tokens[0], ("ifeq".into(), TokenKind::Keyword));
     let (tokens, _) = lex("Makefile", "%.o: %.c", LineState::Normal);
-    assert_eq!(tokens, vec![("%.o".into(), TokenKind::Property)]);
+    assert!(tokens.contains(&("%".into(), TokenKind::Builtin)));
+    assert!(tokens.contains(&(".o".into(), TokenKind::Function)));
 }
 
 // 跨行时收尾的定界符必须完全一致；C 不支持原始字符串，按普通字符串处理。

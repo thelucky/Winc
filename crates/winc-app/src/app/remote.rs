@@ -8,10 +8,13 @@
 //! 模块关闭时命令不可用，不启动 `ssh`；关闭模块会断开已有的连接。
 
 pub(crate) mod mounts;
+pub(crate) mod passwords;
 pub(crate) mod picker;
+pub(crate) mod ports;
 mod programs;
 mod shell_setup;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -34,9 +37,6 @@ use crate::app::{App, TextField, UserEvent};
 use crate::askpass::{Listener, Question};
 use crate::layout::DialogPart;
 
-#[cfg(test)]
-use programs::is_system;
-use programs::programs;
 pub(crate) use shell_setup::{Setup, shell_pending, shell_ready, shells};
 #[cfg(all(test, unix))]
 pub(crate) use shell_setup::{set_shell_ready, set_shells};
@@ -117,6 +117,9 @@ pub(crate) struct RemoteState {
     questions: (Sender<Question>, Receiver<Question>),
     /// 用户是否关闭了本次连接的询问对话框：随后的失败按取消提示。
     pub(in crate::app) declined: bool,
+    /// 本次连接中用户勾选「记住密码」后答复的登录密码：（`用户@主机`，密码）。只在连接期间
+    /// 留在内存中，连接成功后保存到系统的凭据存储（见 [`passwords`]）。
+    password: Option<(String, String)>,
     /// 是否已提示过当前目录所在主机的连接中断：重新连接之前不重复提示。
     lost: bool,
     /// 中止正在进行的连接；没有连接在进行时为 `None`。
@@ -134,6 +137,9 @@ pub(crate) struct RemoteState {
     stepping: bool,
     /// 选择面板在后台读好的目录。
     pub(in crate::app) listed: picker::Listings,
+    /// 本次运行中在各主机上浏览到的位置：（主目录，最后浏览的目录），再浏览该主机时从这里开始
+    /// （见 [`App::browse_host`]）。主目录未知时为空。
+    pub(in crate::app) visited: HashMap<Target, (String, String)>,
     /// 正在进行的连接成功、打开目录之后要打开的文件，及参数中写的目录（见
     /// [`App::open_remote`]）；没有时为 `None`。
     files: Option<(PathBuf, Vec<crate::cli::Target>)>,
@@ -148,6 +154,7 @@ impl Default for RemoteState {
             outcome: Arc::default(),
             questions: channel(),
             declined: false,
+            password: None,
             lost: false,
             abort: None,
             stage: Arc::default(),
@@ -156,6 +163,7 @@ impl Default for RemoteState {
             paused: false,
             stepping: false,
             listed: picker::Listings::default(),
+            visited: HashMap::new(),
             files: None,
             project: None,
         }
@@ -478,7 +486,7 @@ fn connect(
 ) -> Result<(), String> {
     let deploy = Deploy {
         dir: String::new(),
-        programs: programs(),
+        programs: programs::programs(),
     };
     if deploy.programs.is_empty() {
         return Err(t!("workspace-remote-no-server").to_owned());
@@ -503,6 +511,13 @@ fn connect(
         ConnectError::Unsupported(system) => {
             t!("workspace-remote-unsupported-system", system = system)
         }
+        ConnectError::TimedOut => t!("workspace-remote-install-timed-out").to_owned(),
+        // 取出的内容不对时没有原因，按下载的内容不对说明。
+        ConnectError::Fetch(reason) if reason.is_empty() => {
+            let reason = crate::web::Failure::Invalid.message();
+            t!("workspace-remote-download-failed", error = reason)
+        }
+        ConnectError::Fetch(reason) => t!("workspace-remote-download-failed", error = reason),
         other => other.to_string(),
     };
     // 已知是登录 shell 为 cmd 或 PowerShell 的 Windows 主机时直接用那里的命令，不再先探测一次。
@@ -669,6 +684,17 @@ impl App {
         self.config.remote_enabled.unwrap_or(false)
     }
 
+    /// 在后台整理本机缓存的远端服务进程，远程模块打开着时预先取得最常用的一个（见
+    /// [`programs::maintain`]）。`startup` 为真时在本进程中只做一次：每个窗口启动时都会调用。
+    pub(in crate::app) fn prepare_remote_servers(&self, startup: bool) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let prefetch = self.remote_enabled();
+        match startup {
+            true => STARTED.call_once(|| programs::maintain(prefetch)),
+            false => programs::maintain(prefetch),
+        }
+    }
+
     /// 连接主机 `host`（项目名菜单中列出的主机），连接后在面板中浏览其上的目录。
     pub(in crate::app) fn browse_remote_host(&mut self, host: &str) {
         self.open_connect_dialog(host, "", true);
@@ -724,9 +750,11 @@ impl App {
         FormPlan {
             enabled: !host.is_empty() && problem.is_none(),
             problem: problem.map(str::to_owned),
+            problem_in: None,
             confirm: match (dialog.running, self.remote_stage()) {
                 (None, _) => t!("workspace-remote-dialog-connect"),
                 (Some(_), None) => t!("workspace-remote-dialog-connecting"),
+                (Some(_), Some(Stage::Fetching)) => t!("workspace-remote-dialog-preparing"),
                 (Some(_), Some(Stage::Uploading)) => t!("workspace-remote-dialog-installing"),
                 (Some(_), Some(Stage::Starting)) => t!("workspace-remote-dialog-starting"),
             },
@@ -917,6 +945,8 @@ impl App {
         self.remote.connecting = Some(target.clone());
         self.remote.after = after;
         self.remote.declined = false;
+        self.remote.password = None;
+        let allowed = self.config.remote_remember_passwords == Some(true);
         let slot = Arc::clone(&self.remote.outcome);
         let wake = self.link.proxy.clone();
         let staged = wake.clone();
@@ -934,12 +964,20 @@ impl App {
                 };
                 Arc::new(notify) as Notify
             });
-            let listener = wake.filter(|_| !quiet).and_then(|proxy| {
-                Listener::bind(false, move |question| {
-                    let _ = questions.send(question);
-                    let _ = proxy.send_event(UserEvent::RemoteQuestion);
-                })
-            });
+            let passwords = passwords::Passwords::new(target.as_str(), allowed);
+            let listener = match wake {
+                Some(proxy) if !quiet => Listener::bind(false, move |question| {
+                    if let Some(question) = passwords.screen(question) {
+                        let _ = questions.send(question);
+                        let _ = proxy.send_event(UserEvent::RemoteQuestion);
+                    }
+                }),
+                // 自动重新连接只用保存的密码答复，其余请求按取消答复，同不提问时直接失败。
+                _ if quiet && passwords.saved() => Listener::bind(false, move |question| {
+                    drop(passwords.screen(question));
+                }),
+                _ => None,
+            };
             let report = |reached| {
                 *stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(reached);
                 if let Some(proxy) = &staged {
@@ -966,6 +1004,7 @@ impl App {
         if self.notices.shows(NoticeKey::Connect) {
             let host = target.as_str();
             let message = match stage {
+                Stage::Fetching => t!("workspace-remote-preparing", host = host),
                 Stage::Uploading => t!("workspace-remote-installing", host = host),
                 Stage::Starting => t!("workspace-remote-starting", host = host),
             };
@@ -993,6 +1032,7 @@ impl App {
             Ok(_) if aborted => Err(String::new()),
             other => other,
         };
+        self.settle_remote_password(target.as_str(), outcome.is_ok());
         // 连接的提示到此为止；它的按钮已经没有可取消的对象。
         self.dismiss_notice(NoticeKey::Connect);
         // 经对话框连接：失败的原因写在对话框里（用户取消了询问时不写），改了可以再连。
@@ -1346,24 +1386,6 @@ Host -oProxyCommand=x a;b
         assert!(wild("", "") && wild("**", ""));
     }
 
-    #[test]
-    fn only_files_named_after_a_system_are_server_programs() {
-        for name in ["Linux-x86_64", "Linux-aarch64", "Darwin-arm64"] {
-            assert!(is_system(name), "{name}");
-        }
-        // 构建目录中带哈希后缀的文件、调试信息和其他附属文件。
-        for name in [
-            "",
-            "0a1b2c3d4e5f6071",
-            "Linux-x86_64.d",
-            "Linux-",
-            "-x86_64",
-            "a-b-c",
-        ] {
-            assert!(!is_system(name), "{name}");
-        }
-    }
-
     /// 经真实的 `ssh` 连接并取得主目录：需要环境变量 `WINC_TEST_SSH_TARGET`（免输入即可登录的
     /// 主机）和 `WINC_SERVER_DIR`（其中有该主机所用系统的服务进程）。
     #[test]
@@ -1427,12 +1449,11 @@ Host -oProxyCommand=x a;b
         // 那台主机上登录 shell 的 `PATH` 和按名字查找程序：格式化工具由此找到。
         let path = winc_editor::remote_env::login_path(&home).unwrap();
         assert!(path.split(':').any(|dir| dir == "/usr/bin"), "{path}");
-        let sh = winc_editor::remote_env::find_program(&home, "sh").unwrap();
+        let names = ["sh".to_owned(), "winc-no-such-tool".to_owned()];
+        let found = winc_editor::remote_env::find_programs(&target, &names).unwrap();
+        let sh = found[0].as_deref().unwrap();
         assert!(sh.is_absolute() && sh.ends_with("sh"), "{}", sh.display());
-        assert_eq!(
-            winc_editor::remote_env::find_program(&home, "winc-no-such-tool"),
-            None
-        );
+        assert_eq!(found[1], None);
 
         // shell 集成脚本在连接之后写到那台主机上，只有用户本人可以读；shell 随后列出。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

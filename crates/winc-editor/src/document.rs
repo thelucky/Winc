@@ -39,17 +39,21 @@ use large::LargeText;
 use winc_preview::image::Picture;
 use winc_preview::table::Table;
 
+mod brackets;
 pub(crate) mod content;
 pub(crate) mod disk;
 pub mod editorconfig;
 mod edits;
 pub mod encoding;
 mod indentation;
+pub(crate) mod lsp;
 mod parked;
 pub(crate) use parked::Parked;
 pub(crate) mod large;
 mod preview;
 pub(crate) mod progress;
+mod provisional;
+mod replaced;
 #[cfg(test)]
 mod tests;
 
@@ -186,20 +190,26 @@ pub enum PreviewKind {
     Table,
     /// LaTeX：预览只读。
     Latex,
+    /// Mermaid：整个文件按一张图排版，预览只读。
+    Mermaid,
 }
 
 impl PreviewKind {
     /// 全部种类。
-    pub const ALL: [PreviewKind; 4] = [
+    pub const ALL: [PreviewKind; 5] = [
         PreviewKind::Svg,
         PreviewKind::Markdown,
         PreviewKind::Table,
         PreviewKind::Latex,
+        PreviewKind::Mermaid,
     ];
 
-    /// 是否按 Markdown 预览排版（Markdown，以及转换成 Markdown 的 LaTeX）。
+    /// 是否按 Markdown 预览排版（Markdown，以及转换成 Markdown 的 LaTeX、Mermaid）。
     pub fn typeset(self) -> bool {
-        matches!(self, PreviewKind::Markdown | PreviewKind::Latex)
+        matches!(
+            self,
+            PreviewKind::Markdown | PreviewKind::Latex | PreviewKind::Mermaid
+        )
     }
 
     /// 返回语言 `language` 的文本可以预览成哪一种；不能预览的语言返回 `None`。
@@ -209,6 +219,7 @@ impl PreviewKind {
             "markdown" => Some(PreviewKind::Markdown),
             "csv" | "tsv" => Some(PreviewKind::Table),
             "latex" => Some(PreviewKind::Latex),
+            "mermaid" => Some(PreviewKind::Mermaid),
             _ => None,
         }
     }
@@ -481,8 +492,12 @@ pub struct Document {
     pub goal_cell: Option<usize>,
     /// 撤销与重做栈，同时记录内容是否已保存。
     pub history: History,
+    /// 撤销历史中各个整体替换的版本号和为它保存的文本（见 `replaced` 模块）。
+    replaced: Vec<(u64, Content)>,
     /// 逐行的词法高亮状态。
     pub highlighter: Highlighter,
+    /// 括号对解析结果。只在需要绘制括号对引导线时构建（见 [`Document::update_brackets`]）。
+    brackets: Option<Box<winc_syntax::Brackets>>,
     /// 文件的换行风格；新插入的换行使用同一风格。
     pub line_ending: LineEnding,
     /// 文件的编码；保存时按它写回。
@@ -536,10 +551,16 @@ pub struct Document {
     /// 未命名文档在标签上显示的名字（见 [`Document::make_untitled`]）；为 `None` 时显示
     /// `untitled`。有路径时不使用。
     pub untitled_name: Option<String>,
+    /// 未命名文档的初始文本是否为空。
+    empty_origin: bool,
     /// 阅读标签的内容：编辑区显示排版后的 Markdown，没有可切换的源代码，文本为空。
     pub reading: Option<Reading>,
     /// 文本每变化一次加 1，搜索结果等缓存据此判断是否失效。
     pub revision: u64,
+    /// 接入语言服务器时的待同步改动、诊断与内联提示。未接入时为 `None`。
+    pub(crate) lsp: Option<Box<lsp::Attached>>,
+    /// 内联提示每变化一次加 1：提示改变行宽而不改变文本，按版本号缓存的行宽据此一并失效。
+    inlay_epoch: u64,
     /// 滚动位置的首行（行，从 0 起，可以是小数，用于平滑滚动）。
     pub scroll_line: f64,
     /// 横向滚动的偏移（像素）。
@@ -644,7 +665,9 @@ impl Document {
             selection: Selection::default(),
             goal_cell: None,
             history: History::default(),
+            replaced: Vec::new(),
             highlighter: Highlighter::new(winc_syntax::detect("")),
+            brackets: None,
             line_ending: LineEnding::default(),
             encoding: Encoding::Utf8,
             detected_indent: None,
@@ -666,8 +689,11 @@ impl Document {
             rendered: false,
             title: None,
             untitled_name: None,
+            empty_origin: text.rope().is_some_and(|rope| rope.len_chars() == 0),
             reading: None,
             revision: 0,
+            lsp: None,
+            inlay_epoch: 0,
             scroll_line: 0.0,
             scroll_x: 0.0,
             extra: Default::default(),
@@ -725,8 +751,9 @@ impl Document {
     fn open_with(id: DocumentId, path: PathBuf, allow_binary: bool) -> Result<Self, OpenError> {
         let loaded = load(&path, allow_binary)?;
         let mut document = Document::empty(id);
-        document.set_path(path);
+        document.editorconfig = editorconfig::lookup(&path);
         document.set_content(loaded);
+        document.set_file_path(path);
         Ok(document)
     }
 
@@ -747,6 +774,7 @@ impl Document {
         }
         if let Some(title) = self.title.take() {
             self.untitled_name = Some(title);
+            self.empty_origin = self.text.end_pos() == 0;
             self.readonly = false;
         }
     }
@@ -867,7 +895,7 @@ impl Document {
     }
 
     /// 把第 `line` 行的行内列 `col`（字符偏移，从 0 起）换算为显示列；
-    /// 按列对齐的 CSV 返回对齐后的位置。
+    /// 按列对齐的 CSV 返回对齐后的位置，有内联提示的行计入该列之前的提示宽度。
     ///
     /// # Panics
     ///
@@ -892,13 +920,15 @@ impl Document {
             return cells;
         }
         let content = self.text.line_content(line);
+        let gaps = self.inlay_gaps(line);
         match columns {
             Some(columns) => Aligned { columns, tab_width }.col_to_cell(content.slice(), col),
-            None => winc_core::text::col_to_cell(content.slice(), col, tab_width),
+            None => winc_core::text::col_to_cell_gapped(content.slice(), col, tab_width, gaps),
         }
     }
 
-    /// 把第 `line` 行的显示列 `cell` 换算为行内列；按列对齐的 CSV 按列起点查找，其余按 Tab 宽度。
+    /// 把第 `line` 行的显示列 `cell` 换算为行内列；按列对齐的 CSV 按列起点查找，其余按 Tab 宽度，
+    /// 落在内联提示上时取提示之后字符的列。
     ///
     /// # Panics
     ///
@@ -922,9 +952,10 @@ impl Document {
             return col;
         }
         let content = self.text.line_content(line);
+        let gaps = self.inlay_gaps(line);
         match columns {
             Some(columns) => Aligned { columns, tab_width }.cell_to_col(content.slice(), cell),
-            None => winc_core::text::cell_to_col(content.slice(), cell, tab_width),
+            None => winc_core::text::cell_to_col_gapped(content.slice(), cell, tab_width, gaps),
         }
     }
 
@@ -1130,16 +1161,7 @@ impl Document {
         if matches!(command, Command::Undo | Command::Redo) {
             return None;
         }
-        // 多光标时每个选区都会被改写，被删除的文字都要记入撤销历史，按全部选区的总和计算。
-        // 光标（空选区）不占字节，不必逐个计算。
-        let mut total = 0;
-        for selection in self.all_selections().filter(|s| !s.is_empty()) {
-            total += self.text.byte_len(selection.from(), selection.to());
-            if total > EDIT_LIMIT {
-                return Some(t!("editor-selection-too-large-to-edit"));
-            }
-        }
-        None
+        self.oversized_blocked(command)
     }
 
     /// 返回按 `layout` 美化或压缩 JSON（[`Command::ReformatJson`]）时第一个无法转换的选区的原因，
@@ -1263,7 +1285,7 @@ impl Document {
         // `#!` 行通常很短，只取开头 `SHEBANG_CHARS` 个字符，超长的首行无需整行复制。
         let first_line: String = self
             .text
-            .line_content(0)
+            .line_prefix(0, SHEBANG_CHARS * 4)
             .slice()
             .chars()
             .take(SHEBANG_CHARS)
@@ -1312,11 +1334,18 @@ impl Document {
     /// 是否有未保存的修改。
     pub fn is_dirty(&self) -> bool {
         self.history.is_dirty()
+            && !(self.path.is_none() && self.empty_origin && self.text.end_pos() == 0)
     }
 
     /// 最近一次读写时磁盘文件的修改时间。
     pub fn disk_mtime(&self) -> Option<Stamp> {
         self.disk_mtime
+    }
+
+    /// 最近一次读写时磁盘文件的修改时间和长度（字节）。文件每被读写一次都可能改变，按磁盘上的
+    /// 内容算出的结果（例如与已保存版本的改动）据此判断是否过时。
+    pub fn disk_stamp(&self) -> (Option<Stamp>, u64) {
+        (self.disk_mtime, self.disk_len)
     }
 
     /// 恢复备份中上次未保存的内容，返回备份写入后磁盘文件是否被外部修改；无法恢复时返回 `None`。
@@ -1373,18 +1402,12 @@ impl Document {
         if self.readonly || self.locked || self.all_locked {
             return;
         }
+        let transaction = self.leave_provisional_for(transaction);
 
-        // 只有一处改动时记下字节范围，按改动前的文本换算。
-        let bytes = match (&transaction.changes[..], self.text.rope()) {
-            ([change], Some(rope)) => {
-                let start = rope.char_to_byte(change.start.min(rope.len_chars()));
-                Some(ByteEdit {
-                    old: start..start + change.removed.len(),
-                    new: start..start + change.inserted.len(),
-                })
-            }
-            _ => None,
-        };
+        // 改动前的总字节数：改动之后按覆盖范围之后未变的后缀换算出旧文本中的结束位置。
+        let old_bytes = self.text.rope().map(|rope| rope.len_bytes());
+        let span = edits::chars_span(&transaction.changes);
+        let single = transaction.changes.len() == 1;
 
         transaction.apply(&mut Tracked {
             text: &mut self.text,
@@ -1393,6 +1416,7 @@ impl Document {
             whole: &mut self.whole,
             marks: &mut self.marks,
             parked: &mut self.parked,
+            lsp: &mut self.lsp,
         });
         self.selection = transaction.after.clamped(self.text.end_pos());
         let extra = transaction.extra_after.clone();
@@ -1404,43 +1428,25 @@ impl Document {
             } else {
                 self.history.push(transaction);
             }
+            self.forget_replaced();
             self.after_change(first);
-            if let Some(bytes) = bytes {
-                self.edits.set_bytes(self.revision, bytes);
+            if let (Some(old_bytes), Some(span), Some(rope)) = (old_bytes, span, self.text.rope()) {
+                let start = rope.char_to_byte(span.old.start.min(rope.len_chars()));
+                let new_end = rope.char_to_byte(span.new.end.min(rope.len_chars()));
+                let old_end = (new_end + old_bytes).checked_sub(rope.len_bytes());
+                if let Some(old_end) = old_end.filter(|&end| end >= start) {
+                    let bytes = ByteEdit {
+                        old: start..old_end,
+                        new: start..new_end,
+                    };
+                    self.edits.set_bytes(self.revision, bytes, single);
+                }
             }
         }
         // 事务不含其余选区时，文本改动后其余选区随版本号变化自动失效；含其余选区时按事务恢复。
         if !extra.is_empty() {
             self.restore_extra(extra);
         }
-    }
-
-    /// 返回从版本 `revision` 至今的改动合并成的一处字节改动，范围覆盖其间的每次改动。
-    ///
-    /// 版本未变、早于最近 64 次改动、其间某次改动有多处（多个光标），或发生了编辑以外的变化
-    /// （从磁盘重新读取）时返回 `None`。
-    pub fn byte_edit_since(&self, revision: u64) -> Option<ByteEdit> {
-        self.edits.bytes_since(revision, self.revision)
-    }
-
-    /// 记录最近一次改动（`revision` 已递增）的起始行 `line` 和起始位置 `offset`（字符偏移）。
-    fn note_edit(&mut self, line: usize, offset: usize) {
-        self.edits.push(self.revision, line, offset);
-    }
-
-    /// 返回从版本 `revision` 至今始终未变的开头行数：此后的每次改动都位于这些行之下。
-    ///
-    /// 只记录最近 64 次改动；版本更早，或期间发生了编辑以外的变化（从磁盘重新读取、
-    /// 更换语言）时返回 0。版本未变时返回 `usize::MAX`。
-    pub fn unchanged_lines_since(&self, revision: u64) -> usize {
-        self.edits.unchanged_since(revision, self.revision).0
-    }
-
-    /// 返回从版本 `revision` 至今始终未变的开头字符数：此后的每次改动都从这些字符之后开始。
-    ///
-    /// 无法确定与版本未变时的返回值同 [`Document::unchanged_lines_since`]。
-    pub fn unchanged_chars_since(&self, revision: u64) -> usize {
-        self.edits.unchanged_since(revision, self.revision).1
     }
 
     /// 处理文本变化的后续工作：让变化所在行起的高亮失效，递增 `revision`，刷新折叠。

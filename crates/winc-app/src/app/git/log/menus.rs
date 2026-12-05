@@ -75,6 +75,45 @@ impl App {
         Some(view.commits.get(row)?.oid.clone())
     }
 
+    /// 右键点在日志里选中的一段提交上：返回这一段的提交号，新的在前；点在这一段以外时返回
+    /// `None`（由 [`Self::log_context_target`] 改选被点击的提交）。
+    pub(in crate::app) fn log_range_context_target(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Option<Vec<String>> {
+        if !self.log_active() {
+            return None;
+        }
+        let (LogTarget::Row(row) | LogTarget::Avatar(row)) =
+            crate::layout::hit(&self.hits.log, x, y)?
+        else {
+            return None;
+        };
+        let view = self.log_view()?;
+        let (top, bottom) = view
+            .selected_range()
+            .filter(|(a, b)| (*a..=*b).contains(&row))?;
+        let oids = view.commits[top..=bottom]
+            .iter()
+            .map(|c| c.oid.clone())
+            .collect();
+        self.focus = self.log_focus();
+        Some(oids)
+    }
+
+    /// 选中的一段提交 `oids` 能否压缩：没有别的 Git 操作在进行，日志与提交视图是同一个仓库，
+    /// 而且都在当前分支上。是否在当前分支上连续，读出变基范围时再查（见
+    /// [`App::start_squash_commits`]）。
+    pub(in crate::app) fn log_commits_squashable(&self, oids: &[String]) -> bool {
+        let Some(view) = self.log_view() else {
+            return false;
+        };
+        let actions = self.log_commit_actions(oids.first().map_or("", String::as_str), true);
+        let same = self.active_log_root() == self.git.root.as_deref();
+        actions.enabled && same && oids.iter().all(|oid| view.on_head(oid) != Some(false))
+    }
+
     /// 提交号是 `oid` 的提交：`in_log` 时在显示着的日志里找，否则在提交视图的提交历史里找。
     pub(in crate::app) fn log_commit(&self, oid: &str, in_log: bool) -> Option<Commit> {
         if !in_log {
@@ -330,7 +369,9 @@ impl App {
             ),
             LogConfirmed::DropCommit(plan) => super::super::rewrite::drop_prompt(plan),
             // 删除储藏、分支的确认在分支菜单中进行，不经过这里。
-            LogConfirmed::DropStash(_) | LogConfirmed::DeleteBranch(..) => {
+            LogConfirmed::DropStash(_)
+            | LogConfirmed::DropStashes(_)
+            | LogConfirmed::DeleteBranch(..) => {
                 return self.run_log_confirmed(op);
             }
         };
@@ -386,56 +427,18 @@ impl App {
                     move |git, root| git.stash(root, "drop", &stash.oid),
                 );
             }
+            LogConfirmed::DropStashes(confirmed) => {
+                let (root, oids) = *confirmed;
+                if self.git.root.as_ref() == Some(&root) {
+                    self.git_operate(t!("git-op-stash-drop-all").into(), move |git, root| {
+                        git.drop_stashes(root, &oids)
+                    });
+                }
+            }
             LogConfirmed::DeleteBranch(name, force) => self.run_delete_branch(name, force),
             LogConfirmed::DeleteTag(name, target) => self.delete_tag(name, target),
             LogConfirmed::RemoveRemote(name) => self.remove_remote(name),
             LogConfirmed::DropCommit(plan) => self.drop_commit(*plan),
         }
     }
-}
-
-/// 文件 `path` 在版本 `rev` 里与工作区里的并排差异：左边是该版本，右边是磁盘上的内容。
-fn local_diff(git: &Git, root: &Path, rev: &str, path: &Path) -> Result<DiffView, String> {
-    let name = winc_editor::display_name(path).into_owned();
-    let failed = |e: String| t!("git-read-file-failed", name = name.as_str(), error = e);
-    let old = git
-        .content_at(root, rev, path, &Cancel::default())
-        .map_err(failed)?;
-    let new = winc_backend::fs::read(path).map_err(|e| failed(e.to_string()))?;
-    for bytes in old.iter().chain([&new]) {
-        if bytes.len() as u64 > LARGE_FILE {
-            return Err(t!("git-diff-too-large", name = name.as_str()));
-        }
-        if looks_binary(bytes) {
-            return Err(t!("git-diff-binary", name = name.as_str()));
-        }
-    }
-    let language = winc_syntax::detect(&name);
-    let old_title = match old {
-        Some(_) => short(rev).to_owned(),
-        None => t!("git-diff-side-commit-missing", commit = short(rev)),
-    };
-    let old_text = old
-        .as_deref()
-        .map(|b| decode_unknown(b).0)
-        .unwrap_or_default();
-    let blame = |rev: Option<&str>| BlameSource {
-        root: root.to_path_buf(),
-        path: path.to_path_buf(),
-        rev: rev.map(str::to_owned),
-    };
-    let mut view = DiffView::new(
-        DiffSide::new(old_title, &old_text, None, language)
-            .with_missing(old.is_none())
-            .with_blame(blame(Some(rev))),
-        DiffSide::new(
-            t!("git-diff-side-worktree"),
-            &decode_unknown(&new).0,
-            None,
-            language,
-        )
-        .with_blame(blame(None)),
-    );
-    view.snapshot_path = Some(path.to_path_buf());
-    Ok(view)
 }

@@ -239,7 +239,7 @@ fn by_extension(ext: &str) -> Option<(FileGlyph, [u32; 2])> {
         "ex" | "exs" | "heex" | "erl" | "hrl" | "gleam" => (Code, PURPLE),
         "hs" | "lhs" | "elm" | "purs" | "ml" | "mli" | "re" | "res" => (Code, PURPLE),
         "clj" | "cljs" | "cljc" | "edn" | "lisp" | "el" | "scm" | "rkt" => (Code, GREEN),
-        "zig" | "nim" | "v" | "odin" | "d" => (Code, YELLOW),
+        "zig" | "jai" | "nim" | "v" | "odin" | "d" => (Code, YELLOW),
         "pl" | "pm" | "tcl" | "awk" | "sed" => (Code, BLUE),
         "proto" | "thrift" | "capnp" | "fbs" => (Code, TEAL),
         "tf" | "tfvars" | "hcl" | "nix" | "dhall" | "bicep" => (Code, PURPLE),
@@ -257,7 +257,9 @@ fn by_extension(ext: &str) -> Option<(FileGlyph, [u32; 2])> {
 
         // 脚本。
         "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "bashrc" | "zshrc" | "profile"
-        | "bash_profile" | "zprofile" | "envrc" | "mk" | "cmake" | "just" | "nu" => (Shell, SHELL),
+        | "bash_profile" | "zprofile" | "envrc" | "mk" | "mak" | "cmake" | "just" | "nu" => {
+            (Shell, SHELL)
+        }
         "ps1" | "psm1" | "psd1" | "bat" | "cmd" | "vbs" | "vbe" | "wsf" => (Shell, BLUE),
         "applescript" | "scpt" | "ahk" => (Shell, GREY),
 
