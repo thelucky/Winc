@@ -2,6 +2,26 @@
 
 use super::*;
 
+#[test]
+fn favorites_accept_file_commands_and_ignore_invalid_entries() {
+    let path = std::env::temp_dir().join("常用 文件.txt");
+    let encoded = winc_config::Json::String(path.to_string_lossy().into_owned()).compact();
+    let text = format!(
+        r#"[
+            // 兼容手写配置中的注释和末尾逗号。
+            {{"caption":"fav: 常用文件","command":"open_file","args":{{"file":{encoded}}}}},
+            {{"caption":"其他命令","command":"exec","args":{{"file":{encoded}}}}},
+            {{"caption":" ","command":"open_file","args":{{"file":{encoded}}}}},
+            {{"caption":"相对路径","command":"open_file","args":{{"file":"relative.txt"}}}},
+            {{"caption":"缺少参数","command":"open_file"}},
+            null,
+        ]"#
+    );
+    assert_eq!(parse_favorites(&text), vec![("fav: 常用文件".into(), path)]);
+    assert!(parse_favorites("invalid json").is_empty());
+    assert!(parse_favorites("{}").is_empty());
+}
+
 fn titles(query: &str) -> Vec<&'static str> {
     search_palette(query)
         .into_iter()
