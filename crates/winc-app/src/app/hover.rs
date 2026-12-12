@@ -20,7 +20,7 @@ pub enum Hover {
     PickerRow(usize),
     /// 在文件中查找的对话框中的部位。
     SearchDialog(workspace::search_dialog::DialogPart),
-    /// 底部面板「搜索」标签中的部位。
+    /// 辅助栏的「搜索」标签中的部位。
     SearchDock(workspace::search_dialog::DialogPart),
     /// 选择面板里的一个按钮。
     PickerPart(PickerPart),
@@ -35,6 +35,8 @@ pub enum Hover {
     Browser,
     /// 标签栏右端「运行当前文件」。
     RunFile,
+    /// 插件提供的栏按钮。
+    PluginButton(winc_config::plugin::ButtonLocation, usize),
     /// Markdown 预览里的链接（`MarkdownPreview::links` 的序号）。
     MarkdownLink(usize),
     /// 链接地址补全列表的第几行。
@@ -43,6 +45,10 @@ pub enum Hover {
     SelectionTool(crate::app::preview::markdown::toolbar::Tool),
     /// 可编辑的 Markdown 预览中鼠标下的链接（单击放置光标，`⌘` 单击才打开）。
     MarkdownLinkText(usize),
+    /// Markdown 预览中带有 `title` 属性的图片（`hits.markdown_image_titles` 的下标）。
+    MarkdownImage(usize),
+    /// 终端中鼠标下的链接：（绝对行号，起始格）。
+    TerminalLink(u64, usize),
     /// 可编辑的 Markdown 预览中图片的把手。
     ImageHandle,
     /// Markdown 预览中拖动把手上方或下方的插入块按钮。
@@ -73,6 +79,8 @@ pub enum Hover {
     GitPanel(git::panel::PanelHit),
     /// 文件视图中大纲标题行的上沿（上下拖动可调整大纲的高度）。
     OutlineDivider,
+    /// 提交视图中工作树或储藏区域的上沿分隔线（上下拖动可调整该区域的高度）。
+    CommitDrawerDivider(git::commit::CommitDrawer),
     /// 分栏预览中间的分隔线（左右拖动可调整两侧的宽度）。
     SplitDivider,
     /// 编辑区窗格之间的第几道分隔线（拖动可调整两侧的大小）。
@@ -81,6 +89,8 @@ pub enum Hover {
     TerminalSplit(usize),
     /// 终端分栏之间第几条分隔线（见 `App::terminal_group_split_at`）。
     TerminalGroupSplit(usize),
+    /// 第几栏竖向终端列表的左边缘（见 `App::terminal_list_edge_at`）。
+    TerminalListEdge(usize),
     /// 「未提交的更改」标签上的段头、按钮。
     Combined(git::combined::CombinedHit),
     /// 终端面板标签栏上的标签、关闭按钮、「+」和位置按钮。
@@ -177,6 +187,12 @@ impl Hover {
                 | Hover::StatusMessage
                 | Hover::Start(StartAction::Recent(_) | StartAction::RecentFile(_))
                 | Hover::TreeMore
+                // 文件树、搜索结果和改动列表的行：文件详情，或放不下的完整路径。
+                | Hover::TreeRow(_)
+                | Hover::Result(_)
+                | Hover::Commit(
+                    CommitTarget::File(_) | CommitTarget::Dir(_) | CommitTarget::Sticky(..)
+                )
                 | Hover::GitPanel(
                     git::panel::PanelHit::ToEditor
                         | git::panel::PanelHit::ToPanel
@@ -190,12 +206,15 @@ impl Hover {
                 | Hover::Preview(_)
                 | Hover::Browser
                 | Hover::RunFile
+                | Hover::PluginButton(..)
                 | Hover::ViewTab(_)
                 | Hover::Outline(OutlineTarget::FoldAll)
                 | Hover::MarkdownToc(preview::markdown::TocTarget::Pin)
                 | Hover::MarkdownInsert(..)
                 | Hover::MarkdownLink(_)
                 | Hover::MarkdownLinkText(_)
+                | Hover::MarkdownImage(_)
+                | Hover::TerminalLink(..)
                 | Hover::Search(_)
                 | Hover::Panel(
                     PanelButton::OpenFolder
@@ -207,6 +226,7 @@ impl Hover {
                         | PanelButton::Regex
                         | PanelButton::Ignored
                         | PanelButton::OpenOnly
+                        | PanelButton::Mask
                         | PanelButton::ReplaceAll
                 )
                 | Hover::RowAction(..)
@@ -222,19 +242,26 @@ impl Hover {
                 | Hover::RulerChange(_)
                 | Hover::Log(
                     git::log::LogTarget::CopyOid
+                        | git::log::LogTarget::CompareTarget
+                        | git::log::LogTarget::CompareSwap
+                        | git::log::LogTarget::ToggleMessage
                         | git::log::LogTarget::Refresh
                         | git::log::LogTarget::DetailsToggle
                         | git::log::LogTarget::FilesFoldAll
                         | git::log::LogTarget::Avatar(_)
+                        | git::log::LogTarget::Refs(_)
+                        | git::log::LogTarget::CopyRef(_)
                         | git::log::LogTarget::Row(_)
                         | git::log::LogTarget::File(_)
                         | git::log::LogTarget::Line(..)
                         | git::log::LogTarget::BranchRow(_)
+                        | git::log::LogTarget::PullBranch(_)
                 )
                 | Hover::Blame(_)
                 | Hover::InlineBlame(_)
                 | Hover::PickerPart(
                     PickerPart::Pull
+                        | PickerPart::PullRow(_)
                         | PickerPart::Push
                         | PickerPart::Fetch
                         | PickerPart::DockPlaces

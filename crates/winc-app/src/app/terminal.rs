@@ -14,12 +14,16 @@ mod editor;
 mod find;
 pub(crate) mod groups;
 mod helper;
+pub(in crate::app) use helper::reported_path;
 mod keys;
 pub(crate) mod link;
+mod list_edge;
 pub(crate) mod local_paste;
 mod locate;
 pub(crate) mod output;
+mod paste;
 mod pointer;
+mod problems;
 pub(crate) mod python;
 mod remote_open;
 pub(crate) mod run;
@@ -27,6 +31,7 @@ mod session;
 pub(crate) mod shells;
 mod shortcuts;
 mod split;
+mod start;
 pub(crate) mod strip;
 mod tab;
 pub(crate) mod upload;
@@ -56,13 +61,12 @@ pub(crate) use docks::{Dock, DockState};
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) use editor::shell_quote;
 pub(crate) use find::{FIND_OPTIONS_MIN, FindPart, TermFind};
+pub(crate) use helper::TERMINAL_ENV;
 pub(crate) use link::TermLink;
 pub(crate) use pointer::BlockHit;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) use tab::Point;
-pub(crate) use tab::{SETTLE, TabEnd, TermSplit, TermTab, ViewRow};
-#[cfg(all(test, unix))]
-pub(crate) use tab::{Selection, Unit};
+pub(crate) use tab::{SETTLE, TabEnd, TabMark, TermSplit, TermTab, ViewRow};
 
 /// 面板在下面时的默认高度（逻辑像素，含标签栏）。
 pub(crate) const DEFAULT_HEIGHT: f32 = 242.0;
@@ -117,6 +121,8 @@ enum Request {
     Find,
     /// F8：失败命令的输出。
     Errors,
+    /// 失败命令的输出，认出的报错位置变成诊断。
+    Problems,
 }
 
 /// 标签栏上可以点的东西，画的时候记下位置（[`TerminalPanel::hits`]）。
@@ -138,13 +144,15 @@ pub(crate) enum HeaderHit {
     Hide,
     /// 「+」右边选 shell 的按钮。
     ShellMenu,
-    /// 「搜索」标签（在文件中查找的结果）。
-    SearchTab,
-    /// 「搜索」标签的关闭按钮。
-    SearchClose,
+    /// 辅助标签：大纲或结果标签（见 [`crate::app::AuxTab`]）。
+    AuxTab(crate::app::AuxTab),
+    /// 辅助标签的关闭按钮：大纲放回文件树下方，结果标签关掉。
+    AuxClose(crate::app::AuxTab),
     /// 显示「搜索」标签时的「在对话框中打开」。
     SearchDialog,
-    /// 把面板挪到编辑区右边，或者挪回下面。
+    /// 显示大纲标签时的「全部展开」「全部折叠」。
+    OutlineFold,
+    /// 把面板挪到编辑区右边，或者挪回下面；显示辅助标签时把辅助标签整体移到另一个面板。
     Position,
     /// 最大化面板，或者还原（⌘⇧↩）。
     Maximize,
@@ -174,6 +182,16 @@ pub(crate) struct PanelMotion {
     pub clock: Clock,
 }
 
+/// 延后写入指定终端的输入字节，见 [`TerminalPanel::held_input`]。
+struct HeldInput {
+    /// 目标终端的编号。
+    tab: u16,
+    /// 预定的写入时刻。
+    due: Instant,
+    /// 待写入的字节。
+    bytes: Vec<u8>,
+}
+
 /// 终端面板的状态。
 #[derive(Default)]
 pub(crate) struct TerminalPanel {
@@ -185,6 +203,8 @@ pub(crate) struct TerminalPanel {
     pub height: f32,
     /// 面板在编辑区右边时的宽度（逻辑像素）。0 表示还没拖过，用默认值。
     pub width: f32,
+    /// 竖向标签列表的宽度（逻辑像素）。0 表示还没拖过，用默认值（见 [`list_edge::list_width`]）。
+    pub list_width: f32,
     /// 测试里没有窗口、没有时钟：设置后面板的动画都停在这一时刻。
     #[cfg(test)]
     pub frozen: Option<Duration>,
@@ -239,6 +259,9 @@ pub(crate) struct TerminalPanel {
     run_queue: Vec<run::RunStart>,
     /// 新建的标签起来以后先写给它的输入（⌃⇧↩ 发代码时还没有终端）。
     pub pending_input: Option<Vec<u8>>,
+    /// 延后写入终端的输入：Python 交互式解释器会将与括号粘贴紧邻到达的回车并入粘贴内容，发送
+    /// 代码后的回车需延后单独写入。
+    held_input: Option<HeldInput>,
     /// 辅助进程意外退出了：标签和最后一屏还留着，等用户重新启动。
     pub crashed: bool,
     /// 正在询问是否加载的 Python 环境目录；回答之前等着建的标签不建。
@@ -247,6 +270,8 @@ pub(crate) struct TerminalPanel {
     pub python_declined: Vec<PathBuf>,
     /// 按住 ⌘ 时鼠标下的链接。
     pub link: Option<TermLink>,
+    /// 鼠标下的链接，不论是否按着 ⌘；悬停提示用。
+    pub pointed: Option<TermLink>,
     /// 有标签在等新尺寸的一帧、面板又变了时：什么时候不再等（见 [`App::sync_terminal`]）。
     pub resize_due: Option<Instant>,
     /// 启动不了时给用户看的原因，画在面板里。
@@ -267,6 +292,8 @@ pub(crate) struct TerminalPanel {
     last_mouse_cell: Option<(u16, u16)>,
     /// F8 在报错之间跳。
     pub errors: Option<ErrorNav>,
+    /// 失败命令的报错变成的诊断。
+    pub(crate) problems: problems::RunProblems,
     /// 窗口不在前台时结束的长命令，回到窗口时提示。
     pub pending_notice: Option<String>,
     /// 标签栏的动画和拖动。
@@ -302,7 +329,7 @@ impl TerminalPanel {
         for at in 0..self.group_count() {
             (self.editor_at(at), self.group_shown(at)).hash(&mut hasher);
             for tab in self.group_tabs(at) {
-                tab.unseen.hash(&mut hasher);
+                tab.group_mark().hash(&mut hasher);
                 if self.group_shown(at) || self.editor_at(at).is_some() {
                     (tab.id, tab.label(), tab.ended).hash(&mut hasher);
                 }
@@ -341,13 +368,44 @@ impl TerminalPanel {
 
     /// 编号为 `id` 的终端，可以是拆分出的。
     fn by_id(&mut self, id: u16) -> Option<&mut TermTab> {
-        let index = self.index_of(id)?;
-        let tab = &mut self.tabs[index];
-        if tab.id == id {
-            return Some(tab);
+        Self::find_tab(&mut self.tabs, id)
+    }
+
+    /// 在 `tabs` 中查找编号为 `id` 的终端（含拆分出的终端）。
+    fn find_tab(tabs: &mut [TermTab], id: u16) -> Option<&mut TermTab> {
+        tabs.iter_mut().find_map(|tab| {
+            if tab.id == id {
+                return Some(tab);
+            }
+            let split = tab.split.as_mut()?;
+            split.others.iter_mut().find(|other| other.id == id)
+        })
+    }
+
+    /// 向编号为 `id` 且仍在运行的终端写出 `bytes`，并按需补发帧额度；已写出时返回 `true`。
+    pub(super) fn write_input(&mut self, id: u16, bytes: &[u8]) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        let Some(tab) = Self::find_tab(&mut self.tabs, id) else {
+            return false;
+        };
+        if tab.ended.is_some() || bytes.is_empty() {
+            return false;
         }
-        let split = tab.split.as_mut()?;
-        split.others.iter_mut().find(|t| t.id == id)
+        let mut rest = bytes.len() as u64;
+        for chunk in bytes.chunks(INPUT_CHUNK) {
+            rest -= chunk.len() as u64;
+            client.send(&ToHelper::Input {
+                tab: tab.id,
+                bytes: chunk.to_vec(),
+                rest,
+            });
+        }
+        if std::mem::take(&mut tab.credit_due) {
+            client.send(&ToHelper::Credit { tab: tab.id });
+        }
+        true
     }
 
     /// 取出第 `index` 个标签的各个终端，按排列顺序，以及前台终端的位置。
@@ -391,11 +449,21 @@ impl TerminalPanel {
             self.next_request = self.next_request.wrapping_add(1);
             let id = self.next_request;
             self.requests.push((id, tab, purpose));
-            client.send(&ToHelper::History {
-                tab,
-                id,
-                start: from,
-                end: to,
+            let (start, end) = (from, to);
+            client.send(&match purpose {
+                // 命令块先于含输出的一帧到达，屏幕上的行同样向辅助进程要。
+                Request::Problems => ToHelper::Output {
+                    tab,
+                    id,
+                    start,
+                    end,
+                },
+                _ => ToHelper::History {
+                    tab,
+                    id,
+                    start,
+                    end,
+                },
             });
             from = to;
         }
@@ -551,7 +619,7 @@ impl App {
 
     /// 打开面板、焦点放进去；还没有标签时开一个。
     fn open_terminal_panel(&mut self) {
-        self.search_dialog.in_panel = false;
+        self.hide_aux_tab(Dock::Primary);
         let group = self.ensure_terminal_panel_group();
         self.blur_terminal_tab();
         self.rotate_terminal_group(group);
@@ -567,7 +635,7 @@ impl App {
             t.want.push(Vec::new());
             t.want_active = None;
         }
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.start_terminal();
     }
 
@@ -616,7 +684,7 @@ impl App {
             self.detach_terminal_editor_document(document);
         }
         if self.focus.in_terminal() {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
         }
     }
 
@@ -768,8 +836,8 @@ impl App {
             let dock = self.terminal.group_dock(self.terminal.group_at);
             self.reveal_terminal_dock(dock);
             self.set_dock_open(dock, true);
-            if self.search_tab_group(self.terminal.group_at) {
-                self.search_dialog.in_panel = false;
+            if self.aux_tab_group(self.terminal.group_at) {
+                self.hide_aux_tab(dock);
             }
             if self.terminal.height <= 0.0 {
                 self.terminal.height = DEFAULT_HEIGHT;
@@ -787,7 +855,7 @@ impl App {
         t.want.push(cwd);
         // 新建的这一个就是要看的，不再切回恢复时记着的那一个。
         self.terminal.want_active = None;
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.start_terminal();
         self.relayout();
         self.request_redraw();
@@ -940,34 +1008,43 @@ impl App {
             self.tidy_terminal_groups();
         }
         if last {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
         }
         self.terminal_activated();
         self.relayout();
         self.request_redraw();
     }
 
-    /// 清理已删除标签的相关状态：还没回来的取行请求（辅助进程不会再答）、查找、F8、链接、
-    /// 改名字的输入框；焦点在它的输入框里时回到终端。
+    /// 清理已删除标签的相关状态：还没回来的取行请求（辅助进程不会再答）、查找、F8、报错变成的
+    /// 诊断、链接、改名字的输入框。焦点在它的输入框里时回到终端。
     pub(in crate::app::terminal) fn forget_terminal_tab(&mut self, id: u16) {
         let t = &mut self.terminal;
         t.requests.retain(|&(_, tab, _)| tab != id);
         if t.find.as_ref().is_some_and(|f| f.tab == id) {
             t.find = None;
             if self.focus == Focus::TerminalFind {
-                self.focus = Focus::Terminal;
+                self.set_focus(Focus::Terminal);
             }
         }
+        let t = &mut self.terminal;
         if t.errors.as_ref().is_some_and(|e| e.tab == id) {
             t.errors = None;
         }
+        self.forget_run_problems(id);
+        let t = &mut self.terminal;
         if t.link.as_ref().is_some_and(|l| l.tab == id) {
             t.link = None;
+        }
+        if t.pointed.as_ref().is_some_and(|l| l.tab == id) {
+            t.pointed = None;
+        }
+        if t.held_input.as_ref().is_some_and(|h| h.tab == id) {
+            t.held_input = None;
         }
         if t.rename.as_ref().is_some_and(|(tab, _)| *tab == id) {
             t.rename = None;
             if self.focus == Focus::TerminalRename {
-                self.focus = Focus::Terminal;
+                self.set_focus(Focus::Terminal);
             }
         }
     }
@@ -979,7 +1056,7 @@ impl App {
                 self.blur_terminal_tab();
             }
             self.terminal.active = index;
-            self.terminal.tabs[index].unseen = None;
+            self.terminal.tabs[index].mark_seen();
             self.terminal_activated();
             self.request_redraw();
         }
@@ -1012,7 +1089,7 @@ impl App {
             t.find = None;
             t.requests.retain(|r| r.2 != Request::Find);
             if self.focus == Focus::TerminalFind {
-                self.focus = Focus::Terminal;
+                self.set_focus(Focus::Terminal);
             }
         }
         let t = &mut self.terminal;
@@ -1029,7 +1106,7 @@ impl App {
         if t.group_shown(t.group_at)
             && let Some(tab) = t.tabs.get_mut(t.active)
         {
-            tab.unseen = None;
+            tab.mark_seen();
         }
     }
 

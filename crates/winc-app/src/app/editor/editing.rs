@@ -22,17 +22,17 @@ pub struct BraceKey {
 
 /// 返回一行开头 [`MAX_LINE_CHARS`] 个字符占的显示列数。
 ///
-/// 开头全是不含制表符的 ASCII 字符时直接取字节数，无需逐字符测量；
+/// 开头全是可打印 ASCII 字符时直接取字节数，无需逐字符测量；
 /// 实测一屏数十条超长行逐字符测量约需 1.5 ms。
-fn head_cells(line: ropey::RopeSlice<'_>, tab_width: usize) -> usize {
+fn head_cells(line: ropey::RopeSlice<'_>, rule: text::CellRule) -> usize {
     let Some(text) = line.as_str() else {
-        return text::col_to_cell(line, MAX_LINE_CHARS, tab_width);
+        return text::col_to_cell(line, MAX_LINE_CHARS, rule);
     };
     let head = &text.as_bytes()[..text.len().min(MAX_LINE_CHARS)];
-    if head.is_ascii() && !head.contains(&b'\t') {
+    if head.iter().all(|b| (b' '..=b'~').contains(b)) {
         return head.len();
     }
-    text::text_cells(text.chars().take(MAX_LINE_CHARS), 0, tab_width)
+    text::text_cells(text.chars().take(MAX_LINE_CHARS), 0, rule)
 }
 
 impl App {
@@ -56,6 +56,16 @@ impl App {
     /// 代码注释是否以斜体显示（`editor.italicComments`），默认为是。
     pub(crate) fn italic_comments(&self) -> bool {
         self.config.editor_italic_comments != Some(false)
+    }
+
+    /// 是否用标签显示不可见的控制字符（`editor.renderControlCharacters`），默认为是。
+    pub(crate) fn render_control_characters(&self) -> bool {
+        self.config.render_control_characters != Some(false)
+    }
+
+    /// 返回制表位宽度为 `tab_width`、按当前设置决定控制字符宽度的列宽规则。
+    pub(crate) fn cell_rule(&self, tab_width: usize) -> text::CellRule {
+        text::CellRule::new(tab_width, self.render_control_characters())
     }
 
     /// 返回竖向括号对引导线的显示方式。
@@ -93,6 +103,14 @@ impl App {
         ((room / self.metrics.cell).floor() as usize).max(10)
     }
 
+    /// 编辑区是否被铺满的终端遮住（排版时宽度置零）。
+    ///
+    /// 这时按宽度排版的内容（自动换行、合并差异、三栏合并、PDF 页面）保持原状：按零宽重算只会
+    /// 得到极窄的结果，露出时还要沿用它直到过渡结束。
+    pub(in crate::app) fn editor_covered(&self) -> bool {
+        self.layout.editor.w <= 0.0
+    }
+
     /// 文本区宽度是否正在逐帧变化：侧栏或终端面板的动画进行中，或正在拖动两者的分隔条。
     pub(in crate::app) fn text_width_changing(&self) -> bool {
         self.panels.sidebar.motion.is_some()
@@ -113,10 +131,10 @@ impl App {
     ///
     /// 重新断行后，屏幕最上方的文字行保持在原位，不随其上方各行段数的变化而移动。
     pub(in crate::app) fn sync_wrap(&mut self) {
-        if self.sync_diff_wrap() {
+        if self.editor_covered() || self.sync_diff_wrap() {
             return;
         }
-        let width = (self.config.word_wrap == Some(true)).then(|| self.wrap_cells());
+        let width = self.word_wrap_on().then(|| self.wrap_cells());
         let tab_width = self.editor.active_tab_width();
         let resizing = self.text_width_changing();
         let visible = self.visible_lines();
@@ -218,7 +236,9 @@ impl App {
         // 正在进行的平滑滚动按断行前的显示行计算，断行后已不再对应原先的内容。
         self.scroll.glide = None;
         self.relayout();
-        let message = match (self.config.word_wrap == Some(true), self.editor.active()) {
+        let message = match (self.word_wrap_on(), self.editor.active()) {
+            // 编辑区被遮住时尚未断行，无从得知结果。
+            (true, _) if self.editor_covered() => t!("editor-word-wrap-on"),
             (true, _) if self.combined_active() && self.combined_wrap_refused() => {
                 t!("editor-word-wrap-on-large")
             }
@@ -497,7 +517,10 @@ impl App {
                             let cut = slice.len_chars() > MAX_LINE_CHARS;
                             let note = if cut { note_cells() } else { 0 };
                             let inlays = doc.inlay_gaps(line).before(usize::MAX);
-                            (head_cells(slice, tab_width) + inlays + note, true)
+                            (
+                                head_cells(slice, doc.cell_rule(tab_width)) + inlays + note,
+                                true,
+                            )
                         }
                     };
                     // 展开的行在列索引延伸到行尾之前只有估计的宽度，不缓存。
@@ -541,7 +564,7 @@ impl App {
             return;
         };
         let revision = doc.revision;
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.run(Command::DeleteToLineEnd);
         // 只读的文档不会改动，剪贴板也不动。
         if self.editor.active().is_some_and(|d| d.revision != revision) {
@@ -678,6 +701,9 @@ impl App {
         self.set_clipboard(content, whole_line);
 
         if cut {
+            if !whole_line && self.markdown_live() && self.live_delete_selection() {
+                return;
+            }
             // 剪切只删除选中的文字：空选区（光标）替换为空串不算修改。
             self.run(if whole_line {
                 Command::DeleteLine
@@ -852,7 +878,7 @@ impl App {
             self.flash(message);
             return;
         }
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.run(command);
     }
 
@@ -875,6 +901,7 @@ impl App {
     pub(in crate::app) fn select_target(&mut self, from: usize, to: usize) {
         let to = if self.vim_outside_insert() { from } else { to };
         self.select(from, to);
+        self.reveal_in_preview(from);
     }
 }
 

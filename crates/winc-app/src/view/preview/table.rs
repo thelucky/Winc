@@ -592,7 +592,7 @@ fn draw_bar(app: &mut App, frame: &mut Frame<'_>, bar: Rect, index: usize, table
         tabs.push(visible);
         let selected = i == current;
         if selected {
-            frame.rect_corners(tab, [RADIUS_ROW; 4], p.selected, strip);
+            frame.rect_clipped(tab, [RADIUS_ROW; 4], p.selected, strip);
         }
         let color = if selected { p.text } else { p.text_muted };
         let baseline = ui_baseline(app, tab, size);
@@ -604,12 +604,12 @@ fn draw_bar(app: &mut App, frame: &mut Frame<'_>, bar: Rect, index: usize, table
     let left = (scroll / TAB_FADE).min(1.0);
     if left > 0.0 {
         let rect = Rect::new(strip.x, bar.y + 1.0, TAB_FADE, fade_h);
-        frame.with_opacity(left, |frame| fade(frame, rect, p.sidebar_bg, true));
+        frame.with_opacity(left, |frame| fade(app, frame, rect, p.sidebar_bg, true));
     }
     let rest = ((max - scroll) / TAB_FADE).min(1.0);
     if rest > 0.0 {
         let rect = Rect::new(strip.right() - TAB_FADE, bar.y + 1.0, TAB_FADE, fade_h);
-        frame.with_opacity(rest, |frame| fade(frame, rect, p.sidebar_bg, false));
+        frame.with_opacity(rest, |frame| fade(app, frame, rect, p.sidebar_bg, false));
     }
 
     let layout = &mut app.preview.table_layout;

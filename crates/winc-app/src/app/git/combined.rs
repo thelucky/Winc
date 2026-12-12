@@ -26,6 +26,7 @@ use winit::event::MouseButton;
 mod blame;
 mod commit;
 mod find;
+mod scroll;
 mod selection;
 
 use commit::Arrival;
@@ -881,6 +882,7 @@ impl App {
                         self.editor.diff_unified,
                         self.editor.diff_collapse,
                     );
+                    self.editor.apply_file_types(&mut view);
                     if let Body::Ready(old) = &section.body {
                         view.inherit(old);
                     }
@@ -998,10 +1000,14 @@ impl App {
     /// 按设置给各段断行（`editor.wordWrap`），宽度按各段的文字区算；断行变了时视口顶边的内容
     /// 不动。
     fn sync_combined_wrap(&mut self) {
+        if self.editor_covered() {
+            return;
+        }
         let wrap = self.config.word_wrap == Some(true);
         let tab_width = self.editor.active_tab_width();
         let (body, cell) = (self.combined_parts().body, self.metrics.cell);
         let anchor = self.combined_anchor();
+        let controls = self.render_control_characters();
         let Some(tab) = self.git.combined.as_mut() else {
             return;
         };
@@ -1010,6 +1016,7 @@ impl App {
             let Body::Ready(view) = &mut section.body else {
                 continue;
             };
+            view.set_render_controls(controls);
             let parts = diff_parts(body, view, cell, self.diff.split_share);
             let cols = parts.wrap_columns(cell);
             changed |= view.set_wrap(wrap.then_some((cols, tab_width)));
@@ -1187,7 +1194,7 @@ impl App {
             return;
         }
         self.open_path(&path);
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
     }
 
     /// 在单独的差异标签中打开第 `i` 段（段头上的按钮）：可以在那里编辑、按块暂存和逐行追溯。
@@ -1436,7 +1443,7 @@ impl App {
                 if let Some(tab) = self.git.combined.as_mut() {
                     tab.select_section(i);
                 }
-                self.focus = Focus::Editor;
+                self.set_focus(Focus::Editor);
                 if self.pointer.modifiers.alt_key() {
                     // 按住 ⌥ 点段头：全部折叠或全部展开，跟着这一段要变成的样子。
                     self.finish_combined_fold(true);

@@ -1,4 +1,4 @@
-//! 顶栏绘制：标签栏和新建标签按钮，由应用绘制标题栏时右端还有窗口按钮。
+//! 顶栏绘制：标签栏和新建标签按钮，由应用绘制标题栏时两端还有窗口按钮。
 
 use super::sidebar::git_color;
 use super::*;
@@ -11,13 +11,14 @@ pub(in crate::view) fn draw_top_bar(app: &mut App, frame: &mut Frame<'_>) {
     draw_tabs(app, frame);
 }
 
-/// 绘制顶栏右端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。
+/// 绘制顶栏两端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。
 ///
-/// 和顶栏上其他按钮一样，悬停时铺浅色；关闭按钮悬停时铺错误色、图标换成白色，提示点击会
-/// 关掉窗口。终端面板在右边时按钮落在它的标签栏上。
+/// 按钮在哪一端、按什么顺序由桌面的设置决定（见 `crate::gnome`），默认都在右端。和顶栏上其他
+/// 按钮一样，悬停时铺浅色；关闭按钮悬停时铺错误色、图标换成白色，提示点击会关掉窗口。终端面板在
+/// 右边时按钮落在它的标签栏上。
 pub(in crate::view) fn draw_window_controls(app: &App, frame: &mut Frame<'_>) {
     use crate::app::WindowControl;
-    if app.layout.controls.w <= 0.0 {
+    if app.layout.controls.w <= 0.0 && app.layout.controls_left.w <= 0.0 {
         return;
     }
     let p = &*app.palette;
@@ -101,6 +102,28 @@ fn tab_label_width(
     )
 }
 
+/// 返回各标签页的显示名称；多个无有效内容的未命名标签依次编号为 `untitled-1`、`untitled-2`。
+fn tab_display_names(docs: &[winc_editor::Document]) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut names: Vec<_> = docs.iter().map(|d| d.name()).collect();
+    let plain: Vec<usize> = docs
+        .iter()
+        .enumerate()
+        .filter(|(i, doc)| {
+            doc.title.is_none()
+                && doc.path.is_none()
+                && doc.untitled_name.is_none()
+                && names[*i] == "untitled"
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if plain.len() > 1 {
+        for (seq, i) in plain.into_iter().enumerate() {
+            names[i] = std::borrow::Cow::Owned(format!("untitled-{}", seq + 1));
+        }
+    }
+    names
+}
+
 /// 计算每个标签的宽度和显示文本，顺序与文档列表一致。
 ///
 /// 宽度贴合文本，不窄于 [`TAB_WIDTH_MIN`]，取整到整像素。开着「完整显示文件名」
@@ -112,7 +135,7 @@ fn tab_labels(app: &App, frame: &mut Frame<'_>) -> Vec<TabLabel> {
     let docs = app.editor.tabs();
     // 只有同名的标签需要标注上级目录：先数出各名字的标签数，名字唯一的标签不再与其余全部标签
     // 逐一比较（每帧都要计算，标签多时是标签数的平方）。
-    let names: Vec<_> = docs.iter().map(|d| d.name()).collect();
+    let names = tab_display_names(docs);
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for name in &names {
         *counts.entry(name.as_ref()).or_default() += 1;
@@ -274,12 +297,13 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     tabs.list = list;
     tabs.content = content;
 
-    // 当前标签改变后，将该标签滚动到可见范围内，并在两侧留出渐隐区域的宽度。刚打开的标签在
-    // 展开期间逐帧跟随其右边缘，展开完成后才记为已滚入，否则只有展开之初的窄条位于可见范围内。
+    // 当前标签或可见宽度改变后（右端按钮展开、收起，窗口缩放），将该标签滚动到可见范围内，
+    // 并在两侧留出渐隐区域的宽度。刚打开的标签在展开期间逐帧跟随其右边缘，展开完成后才记为
+    // 已滚入，否则只有展开之初的窄条位于可见范围内。
     if let Some(active) = app.editor.active {
         let id = app.editor.documents[active].id;
 
-        if tabs.revealed != Some(id) {
+        if tabs.revealed != Some((id, view.w)) {
             let start = offsets[active];
             let end = start + labels[active].width;
             let margin = if overflow { TAB_FADE } else { 0.0 };
@@ -291,7 +315,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
             }
 
             if grow[active] >= 1.0 {
-                tabs.revealed = Some(id);
+                tabs.revealed = Some((id, view.w));
             }
         }
     }
@@ -408,13 +432,13 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     // 渐隐的强度随离两端的距离在 `TAB_FADE` 内线性变化，滚到两端附近时不突然出现或消失。
     let left = (scroll / TAB_FADE).min(1.0);
     if left > 0.0 {
-        frame.with_opacity(left, |frame| fade(frame, fade_h, p.editor_bg, true));
+        frame.with_opacity(left, |frame| fade(app, frame, fade_h, p.editor_bg, true));
     }
 
     let rest = ((app.tabs.max_scroll() - scroll) / TAB_FADE).min(1.0);
     if rest > 0.0 {
         let right = Rect::new(view.right() - TAB_FADE, top, TAB_FADE, TAB_HEIGHT);
-        frame.with_opacity(rest, |frame| fade(frame, right, p.editor_bg, false));
+        frame.with_opacity(rest, |frame| fade(app, frame, right, p.editor_bg, false));
     }
 
     draw_button(
@@ -449,6 +473,12 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     draw_preview_button(app, frame);
     draw_browser_button(app, frame);
     draw_run_button(app, frame);
+    crate::view::plugin_buttons::draw_placed_buttons(
+        app,
+        frame,
+        winc_config::plugin::ButtonLocation::TabBar,
+        app.layout.top_bar,
+    );
     draw_terminal_return(app, frame);
 }
 
@@ -641,6 +671,14 @@ fn draw_tab(
     if doc.is_dirty() && !hovered {
         let dot = Rect::new(close.x + 5.0, close.y + 5.0, 6.0, 6.0);
         frame.rect_clipped(dot, 3.0, p.modified_dot, view);
+    } else if doc.is_pinned() {
+        // 固定的标签在关闭按钮的位置显示图钉，点击取消固定。
+        let on = app.pointer.hover == Hover::Tab(index, true);
+        if on {
+            frame.rect_clipped(close, close.h / 2.0, p.hover, view);
+        }
+        let color = if on { p.text_muted } else { p.text_dim };
+        icons::pin(frame, center(close), color, view);
     } else if hovered || active {
         draw_tab_close(
             frame,
@@ -713,4 +751,39 @@ pub(in crate::view) fn draw_tab_close(
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use winc_editor::{Command, Document, DocumentId};
+
+    #[test]
+    fn untitled_tabs_extract_first_valid_line_and_number_empty_tabs() {
+        let mut d_content = Document::empty(DocumentId(1));
+        d_content.execute(
+            Command::Insert("\n---\n   hello   world  \nsecond".into()),
+            10,
+            4,
+        );
+        assert_eq!(d_content.name(), "hello world");
+
+        let mut d_long = Document::empty(DocumentId(2));
+        d_long.execute(
+            Command::Insert("abcdefghijklmnopqrstuvwxyz123456".into()),
+            10,
+            4,
+        );
+        assert_eq!(d_long.name(), "abcdefghijklmnopqrstuvw…");
+
+        let mut d_symbols = Document::empty(DocumentId(3));
+        d_symbols.execute(Command::Insert("   --- *** ===\n".into()), 10, 4);
+        assert_eq!(d_symbols.name(), "untitled");
+
+        // 单个空未命名标签仍显示 `untitled`；多个空未命名标签依次编号区分。
+        let one = [Document::empty(DocumentId(4))];
+        assert_eq!(tab_display_names(&one), ["untitled"]);
+        let many = [Document::empty(DocumentId(5)), d_content, d_symbols];
+        assert_eq!(
+            tab_display_names(&many),
+            ["untitled-1", "hello world", "untitled-2"]
+        );
+    }
+}

@@ -55,6 +55,71 @@ impl<'a> Fade<'a> {
     }
 }
 
+/// 控制字符标签的字号与代码字号之比（取自调参）：2 至 3 个大写字母能居中落在对应列宽内，
+/// 两侧仍留出底色的边距。
+const CONTROL_SCALE: f32 = 0.72;
+
+/// 控制字符标签底色的上下内缩（逻辑像素），与内联提示和折叠小块相同。
+const CONTROL_INSET: f32 = 3.0;
+
+/// 控制字符标签底色的左右外留白（逻辑像素，取自调参）：相邻的两个控制字符标签之间留出间隔，
+/// 不连成一块。
+const CONTROL_PAD: f32 = 1.0;
+
+/// 控制字符标签底色的圆角半径（逻辑像素），与选区和查找高亮一致。
+const CONTROL_RADIUS: f32 = 3.0;
+
+/// 在 `(x, y)` 起、宽 `width` 逻辑像素的范围内居中绘制控制字符的缩写 `label`。
+///
+/// 供控制字符标签与块状光标下的反色重绘共用。
+pub(super) fn draw_control_label(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (x, y, width): (f32, f32, f32),
+    label: &str,
+    color: Color,
+    clip: Rect,
+) {
+    let lh = app.fonts.line_height;
+    let font = Font::mono((app.fonts.code * CONTROL_SCALE).max(6.0));
+    let m = frame.metrics(font);
+    let text_w = frame.measure(font, label);
+    let tx = (x + (width - text_w) / 2.0).round();
+    let baseline = (y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent).round();
+    frame.text(font, (tx, baseline), label, color, clip);
+}
+
+/// 在 `(x, baseline)` 处宽 `width` 逻辑像素的范围内绘制控制字符 `label` 的圆角标签。
+fn draw_control_badge(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (x, baseline): (f32, f32),
+    width: f32,
+    label: &str,
+    faded: bool,
+    clip: Rect,
+) {
+    let lh = app.fonts.line_height;
+    let metrics = app.metrics.mono;
+    let lead = (lh - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
+    let y = (baseline - lead).round();
+    let chip = Rect::new(
+        x + CONTROL_PAD,
+        y + CONTROL_INSET,
+        (width - 2.0 * CONTROL_PAD).max(1.0),
+        (lh - 2.0 * CONTROL_INSET).max(1.0),
+    );
+    if chip.right() < clip.x || chip.x > clip.right() {
+        return;
+    }
+    let p = &*app.palette;
+    frame.rect_clipped(chip, CONTROL_RADIUS, p.selected_inactive, clip);
+    let edge = Stroke::rounded_rect(chip.inset(0.5, 0.5), (CONTROL_RADIUS - 0.5).max(0.0));
+    frame.stroke(&edge, 1.0, p.indent_guide_active, clip);
+    let color = if faded { p.text_dim } else { p.text_muted };
+    draw_control_label(app, frame, (x, y, width), label, color, clip);
+}
+
 /// 绘制自动换行时一行中的一段（`range` 范围内的字符），从第 `start` 格开始（后续各段先留出缩进），
 /// 基线为 `baseline`，返回绘制结束时的格数。`faded` 中的列改用 [`Palette::text_dim`]；各字符之前
 /// 留出虚拟宽度 `gaps`（内联提示另行绘制）。
@@ -71,6 +136,7 @@ pub(super) fn draw_glyph_run(
 ) -> usize {
     let p = &*app.palette;
     let cell = app.metrics.cell;
+    let rule = app.cell_rule(tab_width);
     let italic_comments = app.italic_comments();
     let mut cells = start;
     let mut token = tokens.partition_point(|t| t.end <= range.start);
@@ -84,10 +150,28 @@ pub(super) fn draw_glyph_run(
     for col in range {
         let c = chars[col];
         cells += gap.at(col);
-        let width = behind.cells(c, cells, tab_width);
+        let width = behind.cells(c, cells, rule);
         let x = origin_x + cells as f32 * cell;
         cells += width;
         if c == ' ' || c == '\t' || x > clip.right() || col < joined {
+            continue;
+        }
+        let dim = fade.at(col).0;
+        if rule.controls
+            && let Some(label) = text::control_label(c)
+        {
+            draw_control_badge(
+                app,
+                frame,
+                (x, baseline),
+                width as f32 * cell,
+                label,
+                dim,
+                clip,
+            );
+            continue;
+        }
+        if width == 0 && c.is_control() {
             continue;
         }
         while tokens.get(token).is_some_and(|t| t.end <= col) {
@@ -98,7 +182,7 @@ pub(super) fn draw_glyph_run(
             .filter(|t| t.start <= col)
             .map_or(TokenKind::Text, |t| t.kind);
         let font = (token_font(kind, app.fonts.code, italic_comments), cell);
-        let color = match fade.at(col).0 {
+        let color = match dim {
             true => p.text_dim,
             false => p.token(kind),
         };
@@ -115,7 +199,7 @@ pub(super) fn wrapped_spans(
     chars: &[char],
     breaks: &winc_core::wrap::Breaks,
     (from, to): (usize, usize),
-    (tab_width, gaps): (usize, text::Gaps<'_>),
+    (rule, gaps): (text::CellRule, text::Gaps<'_>),
     mut f: impl FnMut(usize, usize, usize),
 ) {
     let to = to.min(chars.len());
@@ -134,7 +218,7 @@ pub(super) fn wrapped_spans(
             let mut gap = text::GapCursor::new(gaps, range.start);
             for (i, &c) in chars[range.start..col].iter().enumerate() {
                 cell += gap.at(range.start + i);
-                cell += behind.cells(c, cell, tab_width);
+                cell += behind.cells(c, cell, rule);
             }
             cell
         };
@@ -148,18 +232,28 @@ pub(super) fn wrapped_spans(
 
 /// 第 `col` 列的空格或制表符在 `mode` 下是否显示。
 ///
-/// `boundary` 是行首空白结束或行尾空白开始的列，`selected` 表示该列是否在选区内。
+/// `edge` 是行首空白结束或行尾空白开始的列，`selected` 返回该列是否在选区内。超长行的 `chars`
+/// 只含可见的一段，`outside` 是段前、段后紧邻的字符，边界模式据此判断两端。
 pub(in crate::view) fn whitespace_shown(
     mode: RenderWhitespace,
+    chars: &[char],
     col: usize,
-    boundary: usize,
+    edge: usize,
+    outside: [Option<char>; 2],
     selected: impl FnOnce() -> bool,
 ) -> bool {
     match mode {
         RenderWhitespace::None => false,
+        // 制表符总是标出；空格在行首、行尾或与其他空白相邻时标出。
+        RenderWhitespace::Boundary => {
+            let before = col.checked_sub(1).map_or(outside[0], |i| Some(chars[i]));
+            let after = chars.get(col + 1).copied().or(outside[1]);
+            let blank = |c| matches!(c, None | Some(' ' | '\t' | '\n' | '\r'));
+            chars[col] == '\t' || blank(before) || blank(after)
+        }
         RenderWhitespace::Selection => selected(),
-        RenderWhitespace::Leading => col < boundary,
-        RenderWhitespace::Trailing => col >= boundary,
+        RenderWhitespace::Leading => col < edge,
+        RenderWhitespace::Trailing => col >= edge,
         RenderWhitespace::All => true,
     }
 }
@@ -254,6 +348,7 @@ pub(in crate::view) fn draw_faded_glyphs(
     let p = &*app.palette;
     let mut fade = Fade::new(faded);
     let cell = app.metrics.cell;
+    let rule = app.cell_rule(tab_width);
     let ligatures = app.config.editor_font_ligatures == Some(true);
     let italic_comments = app.italic_comments();
     let mut cells = 0;
@@ -268,7 +363,7 @@ pub(in crate::view) fn draw_faded_glyphs(
         if gapped {
             cells += gap.at(col);
         }
-        let width = behind.cells(c, cells, tab_width);
+        let width = behind.cells(c, cells, rule);
         let x = origin_x + cells as f32 * cell;
         cells += width;
 
@@ -285,6 +380,25 @@ pub(in crate::view) fn draw_faded_glyphs(
             continue;
         }
 
+        let (dim, fade_end) = fade.at(col);
+        if rule.controls
+            && let Some(label) = text::control_label(c)
+        {
+            draw_control_badge(
+                app,
+                frame,
+                (x, baseline),
+                width as f32 * cell,
+                label,
+                dim,
+                clip,
+            );
+            continue;
+        }
+        if width == 0 && c.is_control() {
+            continue;
+        }
+
         while tokens.get(token).is_some_and(|t| t.end <= col) {
             token += 1;
         }
@@ -292,7 +406,6 @@ pub(in crate::view) fn draw_faded_glyphs(
         let current = tokens.get(token).filter(|t| t.start <= col);
         let kind = current.map_or(TokenKind::Text, |t| t.kind);
         let font = (token_font(kind, app.fonts.code, italic_comments), cell);
-        let (dim, fade_end) = fade.at(col);
         let color = if dim { p.text_dim } else { p.token(kind) };
         let at = (x, baseline);
         // 连字只在同一种颜色之内：到所在记号的末尾，或到下一个记号的开头；也不跨过变淡的边界和
@@ -352,6 +465,7 @@ pub(super) fn draw_columns(
     use winc_syntax::columns::COLUMN_KINDS;
     let p = &*app.palette;
     let cell = app.metrics.cell;
+    let controls = app.render_control_characters();
     let mut joined = 0;
     for (col, &c) in chars.iter().enumerate() {
         let (start, end) = (positions[col], positions[col + 1]);
@@ -359,7 +473,16 @@ pub(super) fn draw_columns(
         if x > clip.right() {
             break;
         }
-        if c.is_whitespace() || x + (end - start) as f32 * cell < clip.x || col < joined {
+        if x + (end - start) as f32 * cell < clip.x || col < joined {
+            continue;
+        }
+        // 垂直制表符、换页符与 NEL 在 Unicode 中属于空白，先于空白过滤处理控制字符标签。
+        if controls && let Some(label) = text::control_label(c) {
+            let width = label.len() as f32 * cell;
+            draw_control_badge(app, frame, (x, baseline), width, label, false, clip);
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
             continue;
         }
         let field = fields[col];
@@ -375,45 +498,6 @@ pub(super) fn draw_columns(
         joined = col + draw_grid_char(frame, font, (x, baseline), (chars, col), color, clip);
     }
     positions.last().copied().unwrap_or(0)
-}
-
-impl App {
-    /// 为文档 `doc` 第 `line` 行的字符 `chars` 着色，结果写入 `tokens`，返回下一行行首的状态；
-    /// 长行的结果跨帧复用（[`LineTokens`]）。
-    pub(super) fn highlight_cached(
-        &self,
-        doc: &winc_editor::Document,
-        line: usize,
-        language: &'static winc_syntax::Language,
-        chars: &[char],
-        state: LineState,
-        tokens: &mut Vec<winc_syntax::Token>,
-    ) -> LineState {
-        // 表格不做语法着色，按列着色；按列对齐时由 `draw_columns` 逐字符着色，颜色相同。
-        if let Some(separator) = doc.delimiter() {
-            winc_syntax::columns::column_tokens(chars, separator, tokens);
-            return state;
-        }
-        if chars.len() < LONG_TOKENS_MIN {
-            return winc_syntax::highlight_line(language, chars, state, tokens);
-        }
-        let key = (doc.id, doc.revision, line, chars.len(), state, language.id);
-        let mut cache = self.caches.line_tokens.borrow_mut();
-        if let Some(i) = cache.entries.iter().position(|(k, ..)| *k == key) {
-            let entry = cache.entries.remove(i);
-            tokens.clear();
-            tokens.extend_from_slice(&entry.1);
-            let next = entry.2;
-            cache.entries.push(entry);
-            return next;
-        }
-        let next = winc_syntax::highlight_line(language, chars, state, tokens);
-        if cache.entries.len() >= LONG_TOKENS_LINES {
-            cache.entries.remove(0);
-        }
-        cache.entries.push((key, tokens.clone(), next));
-        next
-    }
 }
 
 /// 在等宽网格上绘制从 `chars[col]` 起的一个单位，返回已处理的字符数，见 [`draw_grid_unit`]。
@@ -534,4 +618,20 @@ pub(in crate::view) fn loose_cells(chars: &[char], tab_width: usize) -> Vec<usiz
             width
         })
         .collect()
+}
+
+/// 边界模式略去词间的单个空格；超长行两端按段外的字符判断。
+#[cfg(test)]
+#[test]
+fn boundary_leaves_out_single_spaces_between_words() {
+    let shown = |line: &str, outside| {
+        let chars: Vec<char> = line.chars().collect();
+        let mode = RenderWhitespace::Boundary;
+        (0..chars.len())
+            .filter(|&col| matches!(chars[col], ' ' | '\t'))
+            .filter(|&col| whitespace_shown(mode, &chars, col, 0, outside, || false))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(" a b  c\td ", [None, None]), [0, 4, 5, 7, 9]);
+    assert_eq!(shown("a ", [None, Some('b')]), []);
 }

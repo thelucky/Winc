@@ -29,7 +29,7 @@ pub struct Memo {
     /// 段落的排版结果。
     pub(crate) flows: HashMap<u64, Arc<Piece>>,
     /// 代码块每一行的排版结果和行末的词法状态。
-    pub(crate) lines: HashMap<u64, (Arc<Piece>, winc_syntax::LineState)>,
+    pub(crate) lines: HashMap<u64, Arc<Piece>>,
     /// 量出的（最长词宽，整段宽，最宽的不可拆分单元宽），都是逻辑像素。
     pub(crate) measures: HashMap<u64, (f32, f32, f32)>,
     /// 上次调用 [`Memo::take_touched`] 之后读取或写入的条目。
@@ -170,15 +170,27 @@ impl Item {
                 color: *color,
                 radii: *radii,
             },
-            Item::Image { rect: r, path, at } => Item::Image {
+            Item::Image {
+                rect: r,
+                path,
+                at,
+                title,
+            } => Item::Image {
                 rect: rect(r),
                 path: path.clone(),
                 at: at.map(|(c, s)| (c + dc, s)),
+                title: title.clone(),
             },
-            Item::Link { rect: r, url, text } => Item::Link {
+            Item::Link {
+                rect: r,
+                url,
+                text,
+                title,
+            } => Item::Link {
                 rect: rect(r),
                 url: Arc::clone(url),
                 text: text.clone(),
+                title: title.clone(),
             },
             Item::Spot { rect: r, at } => Item::Spot {
                 rect: rect(r),
@@ -211,11 +223,13 @@ impl Item {
                 text,
                 diagram,
                 command,
+                source,
             } => Item::Code {
                 rect: rect(r),
                 text: Arc::clone(text),
                 diagram: *diagram,
                 command: *command,
+                source: *source,
             },
             Item::Path {
                 rect: r,
