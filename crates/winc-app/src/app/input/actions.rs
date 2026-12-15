@@ -5,6 +5,7 @@
 use winc_core::transform::{Case, JsonLayout};
 use winc_editor::panes::Axis;
 use winc_editor::{Command, EntryKind, FoldCommand};
+use winc_lsp::NavigationKind::{Declaration, Implementation, Supertypes, TypeDefinition};
 use winc_preview::markdown::paragraph::Kind;
 use winit::keyboard::NamedKey;
 
@@ -94,19 +95,24 @@ impl App {
             GoToSymbol => self.open_symbols(),
             GoToLine => self.open_goto(),
             GoToDefinition => self.go_to_definition(),
-            GoToImplementation => self.go_to_implementation(),
+            GoToImplementation => self.go_to_lsp_symbol(Implementation),
+            GoToSupertypes => self.go_to_lsp_symbol(Supertypes),
+            GoToDeclaration => self.go_to_lsp_symbol(Declaration),
+            GoToTypeDefinition => self.go_to_lsp_symbol(TypeDefinition),
+            SwitchHeaderSource => self.switch_header_source(),
             OpenLink => self.open_caret_link(),
             FindReferences => self.find_references(),
             GoBack => self.navigate_history(false),
             GoForward => self.navigate_history(true),
+            JumpHistory => self.list_jump_history(),
             Settings => self.open_settings(),
             ExportSettings => self.pick(Pick::ExportSettings),
+            OpenConfigFile => self.open_global_config(),
             ImportSettings => self.pick(Pick::ImportSettings),
             ReleaseNotes => self.open_release_notes(crate::release_notes::Scope::All),
             RecentNotices => self.open_notice_history(),
             KeyboardShortcuts => {
-                self.open_settings();
-                self.settings_show_page(SettingsPage::Keys);
+                self.open_settings_target(crate::winc::SettingsTarget::Page(SettingsPage::Keys));
             }
             RecordKeys if self.settings.open => self.toggle_recording(),
             RecordKeys => return false,
@@ -115,6 +121,8 @@ impl App {
             EditProjectSnippets => self.edit_snippet_file(SnippetPlace::Project),
 
             NewFile => self.new_file(),
+            NewFileInCurrentFolder => self.start_new_file_in_current_folder(),
+            NewFileInRoot => self.start_new_file_in_root(),
             NewWindow => self.new_window(None),
             ReloadFromDisk => self.reload_from_disk(),
             OpenFile => self.pick(Pick::Open),
@@ -376,7 +384,18 @@ impl App {
             TransformToTitlecase => editing(self, Command::ChangeCase(Case::Title)),
             SortLinesAscending => editing(self, Command::SortLines { descending: false }),
             SortLinesDescending => editing(self, Command::SortLines { descending: true }),
-            TrimTrailingWhitespace => editing(self, Command::TrimTrailingWhitespace),
+            TrimTrailingWhitespace => {
+                if let Some(id) = self
+                    .editor
+                    .active()
+                    .filter(|d| d.is_large() && d.readonly_reason().is_none())
+                    .map(|d| d.id)
+                {
+                    self.trim_large_trailing_whitespace(id);
+                } else {
+                    editing(self, Command::TrimTrailingWhitespace);
+                }
+            }
             UnescapeUnicode | EscapeUnicode => {
                 // 所有选区都是空的才转换整个文件，否则只转换选中的部分。
                 let whole = (self.editor.active())
@@ -525,6 +544,7 @@ impl App {
             PreviewSelected => self.open_selected(true),
 
             ToggleSidebar => self.toggle_sidebar(),
+            CollapseAllFolders => self.run_tree_tool(crate::layout::TreeTool::CollapseAll),
             FocusSidebar => self.focus_sidebar(),
             ShowFiles => self.show_files(),
             IncreaseFontSize => self.step_font_size(Some(true)),
@@ -682,6 +702,7 @@ impl App {
             }
             GitFileHistory => self.git_current_file_history(),
             GitCompareWithBranch => self.git_compare_active_with_branch(),
+            GitCompareWithPrevious => self.git_compare_active_with_previous(),
             GitSelectionHistory => self.git_selection_history(),
             GitBlame => self.toggle_blame(),
             GitRevertChange if self.combined_active() => {
@@ -821,7 +842,11 @@ impl App {
             Action::DiffCopyToLeft | Action::DiffCopyToRight if !self.file_pair_active() => {
                 return false;
             }
-            Action::RunConfiguration | Action::EditProjectSnippets
+            Action::RunConfiguration
+            | Action::EditProjectSnippets
+            | Action::CollapseAllFolders
+            | Action::NewFileInCurrentFolder
+            | Action::NewFileInRoot
                 if self.editor.root().is_none() =>
             {
                 return false;
@@ -891,8 +916,22 @@ impl App {
             }
             // 没有支持代码操作的服务器时不可用：IDEA 方案中同一个键 `⌥↩` 选中全部匹配。
             Action::LspCodeActions if !self.lsp_code_actions_available() => return false,
-            // 没有支持查找实现的服务器时不可用，命令面板中不列出。
-            Action::GoToImplementation if !self.lsp_implementation_available() => return false,
+            // 命令面板只列出当前文档的服务器支持的跳转。
+            Action::GoToImplementation if !self.lsp_navigation_available(Implementation) => {
+                return false;
+            }
+            Action::GoToSupertypes if !self.lsp_navigation_available(Supertypes) => {
+                return false;
+            }
+            Action::GoToDeclaration if !self.lsp_navigation_available(Declaration) => {
+                return false;
+            }
+            Action::GoToTypeDefinition if !self.lsp_navigation_available(TypeDefinition) => {
+                return false;
+            }
+            Action::SwitchHeaderSource if !self.switch_header_source_available() => {
+                return false;
+            }
             // Git 面板中的日志获得焦点时，编辑、查找文字的命令不作用于编辑区的文档；复制和查找
             // 按日志处理（复制提交号、筛选），日志自己的命令照常执行。
             _ if self.focus == Focus::GitPanel

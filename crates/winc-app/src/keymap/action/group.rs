@@ -13,12 +13,18 @@ impl Action {
             | GoToLine
             | GoToDefinition
             | GoToImplementation
+            | GoToSupertypes
+            | GoToDeclaration
+            | GoToTypeDefinition
+            | SwitchHeaderSource
             | OpenLink
             | FindReferences
             | GoBack
             | GoForward
+            | JumpHistory
             | Settings
             | ExportSettings
+            | OpenConfigFile
             | ImportSettings
             | ReleaseNotes
             | RecentNotices
@@ -30,6 +36,8 @@ impl Action {
             | InstallShellCommand
             | UninstallShellCommand => Group::General,
             NewFile
+            | NewFileInCurrentFolder
+            | NewFileInRoot
             | OpenFile
             | OpenFolder
             | OpenProject
@@ -211,7 +219,8 @@ impl Action {
             | DeleteFilePermanently
             | OpenSelected
             | PreviewSelected
-            | FindInFolder => Group::Tree,
+            | FindInFolder
+            | CollapseAllFolders => Group::Tree,
             ToggleSidebar
             | FocusSidebar
             | ShowFiles
@@ -290,6 +299,7 @@ impl Action {
             | GitStageFile
             | GitFileHistory
             | GitCompareWithBranch
+            | GitCompareWithPrevious
             | GitSelectionHistory
             | GitBlame
             | ShowCommit
@@ -390,6 +400,7 @@ impl Action {
             | Action::GitStageFile
             | Action::GitFileHistory
             | Action::GitCompareWithBranch
+            | Action::GitCompareWithPrevious
             | Action::GitSelectionHistory
             | Action::GitBlame
             | Action::ShowCommit
@@ -447,6 +458,10 @@ impl Action {
             | Action::EditSnippets
             | Action::EditProjectSnippets => Some(Module::Plugins),
             Action::GoToImplementation
+            | Action::GoToSupertypes
+            | Action::GoToDeclaration
+            | Action::GoToTypeDefinition
+            | Action::SwitchHeaderSource
             | Action::LspStart
             | Action::LspStop
             | Action::LspRestart

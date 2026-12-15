@@ -83,6 +83,33 @@ impl App {
         if self.lsp_tip_key(event) {
             return;
         }
+        if self.overlays.color_picker.is_some() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_color_picker(true);
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.close_color_picker(false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.close_log_refs_popover() {
+            return;
+        }
+        if self.preview.table_layout.filter_popover.is_some() {
+            let m = self.pointer.modifiers;
+            let cmd = if cfg!(target_os = "macos") {
+                m.super_key()
+            } else {
+                m.control_key()
+            };
+            if self.table_filter_key(&event.logical_key, cmd) {
+                return;
+            }
+        }
         self.dismiss_hover_card();
 
         let m = self.pointer.modifiers;
@@ -145,12 +172,7 @@ impl App {
             self.on_key_plugin_input(event, &base, cmd);
             return;
         }
-        // 设置浮层是模态的：打开期间只处理它自己的按键，其他快捷键不会传到下层。
-        if self.settings.open {
-            self.on_key_settings(event, &base, cmd);
-            return;
-        }
-        // 新建工作树对话框也是模态窗口。
+        // 独立设置页上的表单优先接收按键，Esc 只取消当前操作。
         if self.overlays.form_dialog.is_some() {
             if self.picker_chooses_form_base() {
                 if cmd && base == "v" {
@@ -161,6 +183,10 @@ impl App {
                 return;
             }
             self.on_key_dialog(event, &base, cmd);
+            return;
+        }
+        if self.settings.open {
+            self.on_key_settings(event, &base, cmd);
             return;
         }
 
@@ -201,6 +227,9 @@ impl App {
             if self.focus != Focus::TerminalRename {
                 self.finish_terminal_rename(true);
             }
+            if self.focus != Focus::TabRename {
+                self.finish_tab_rename(true);
+            }
             return;
         }
 
@@ -236,6 +265,7 @@ impl App {
             Focus::TerminalFind | Focus::TerminalRename if cmd && base == "v" => self.paste(),
             Focus::TerminalFind => self.on_key_terminal_find(event, &base, cmd),
             Focus::TerminalRename => self.on_key_terminal_rename(event, &base, cmd),
+            Focus::TabRename => self.on_key_tab_rename(event, &base, cmd),
         }
     }
 
@@ -680,9 +710,13 @@ impl App {
     /// 处理侧栏搜索面板四个输入框中的按键。
     fn on_key_panel_field(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
         let shift = self.pointer.modifiers.shift_key();
+        let multiline = matches!(self.focus, Focus::GlobalQuery | Focus::GlobalReplace);
 
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => self.leave_panel(),
+            Key::Named(NamedKey::ArrowUp) if cmd => self.step_panel_focus(true),
+            Key::Named(NamedKey::ArrowDown) if cmd => self.step_panel_focus(false),
+            key if multiline && self.find_field_key(key) => {}
             // 替换输入框中 `↩` 执行替换；其余输入框中 `↩` 跳到下一处，`⇧↩` 跳到上一处。
             Key::Named(NamedKey::Enter) => {
                 if let Some(field) = self.focused_field() {
@@ -694,8 +728,6 @@ impl App {
                     _ => self.step_from_field(shift),
                 }
             }
-            Key::Named(NamedKey::ArrowUp) if cmd => self.step_panel_focus(true),
-            Key::Named(NamedKey::ArrowDown) if cmd => self.step_panel_focus(false),
             Key::Named(NamedKey::ArrowUp) if !shift => self.edit_field(|f| f.recall(true)),
             Key::Named(NamedKey::ArrowDown) if !shift => self.edit_field(|f| f.recall(false)),
             Key::Named(NamedKey::Tab) => self.cycle_panel_focus(shift),

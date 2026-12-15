@@ -4,8 +4,8 @@ use super::*;
 fn command_palette_opens_favorites_and_reloads_the_configuration() {
     use crate::app::plugins::PluginCatalog;
 
-    let dir = navigation_folder("palette-favorites");
-    let file = dir.join("main.py");
+    let dir = sample_folder("palette-favorites");
+    let file = dir.join("src/main.rs");
     let config = dir.join("favorites.json");
     let encoded = winc_config::Json::String(file.to_string_lossy().into_owned()).compact();
     let text = format!(

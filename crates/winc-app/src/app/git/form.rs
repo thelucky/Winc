@@ -57,8 +57,6 @@ pub(crate) enum FormKind {
     AddRepository,
     /// 为指定的最近目录或项目设置别名。
     RenameGroup(PathBuf),
-    /// 给标签对应的磁盘文件改名：输入新的文件名。
-    RenameFile(PathBuf),
     /// 交互式变基。
     Rebase(Box<RebaseForm>),
     /// 连接远端主机：主机、端口，见 [`crate::app::remote`]。
@@ -125,7 +123,6 @@ impl FormKind {
             FormKind::LogPath => Some(QuestionView::log_path()),
             FormKind::AddRepository => Some(QuestionView::add_repository()),
             FormKind::RenameGroup(_) => Some(QuestionView::rename_group()),
-            FormKind::RenameFile(_) => Some(QuestionView::rename_file()),
             FormKind::Worktree
             | FormKind::Branch { .. }
             | FormKind::Clone(_)
@@ -355,11 +352,17 @@ impl App {
             self.close_prompt();
         }
         self.finish_name_input();
-        self.close_settings();
-
-        let back = match self.focus {
-            focus @ (Focus::Editor | Focus::Tree | Focus::CommitList | Focus::Terminal) => focus,
-            _ => Focus::Editor,
+        // 独立设置窗口承载插件安装表单，关闭设置会连同下载进度和错误提示一起隐藏。
+        let back = if self.is_settings_window() {
+            Focus::Settings
+        } else {
+            self.close_settings();
+            match self.focus {
+                focus @ (Focus::Editor | Focus::Tree | Focus::CommitList | Focus::Terminal) => {
+                    focus
+                }
+                _ => Focus::Editor,
+            }
         };
         self.overlays.form_dialog = Some(FormDialog {
             kind,
@@ -550,15 +553,6 @@ impl App {
                 base_enabled: false,
                 dir: None,
             },
-            FormKind::RenameFile(_) => FormPlan {
-                problem: None,
-                problem_in: None,
-                confirm: t!("workspace-file-rename-button"),
-                enabled: !dialog.name.text().trim().is_empty(),
-                base: String::new(),
-                base_enabled: false,
-                dir: None,
-            },
             FormKind::AddRepository => FormPlan {
                 problem: None,
                 problem_in: None,
@@ -657,13 +651,7 @@ impl App {
     fn worktree_plan(&self, dialog: &FormDialog) -> FormPlan {
         let name = dialog.name.text().trim();
         let base = self.base_label(dialog.base.as_deref());
-        let dir = |local: &str| {
-            let local = if local.is_empty() { "…" } else { local };
-            match &dialog.folder {
-                Some(folder) => Some(unique_dir(folder, local)),
-                None => self.new_worktree_dir(local),
-            }
-        };
+        let dir = |local: &str| self.preview_worktree_dir(dialog.folder.as_deref(), local);
         let plan = |problem: Option<String>| FormPlan {
             enabled: problem.is_none(),
             problem,
@@ -788,11 +776,6 @@ impl App {
             self.rename_recent(folder, name);
             return;
         }
-        if let FormKind::RenameFile(path) = &dialog.kind {
-            let (path, name) = (path.clone(), dialog.name.text().to_owned());
-            self.submit_rename_file(path, name);
-            return;
-        }
         if matches!(dialog.kind, FormKind::AddRepository) {
             let path = self.repository_input_path(dialog.name.text());
             self.close_form_dialog();
@@ -838,7 +821,6 @@ impl App {
             | FormKind::GoToRevision
             | FormKind::CompareRevision { .. }
             | FormKind::RenameGroup(_)
-            | FormKind::RenameFile(_)
             | FormKind::LogPath
             | FormKind::AddRepository => {}
             FormKind::Clone(_) => self.submit_clone(),

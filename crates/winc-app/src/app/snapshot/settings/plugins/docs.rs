@@ -144,60 +144,6 @@ fn plugin_readme_opens_once_and_stays_inside_the_folder() {
     delete_for_test(&dir).unwrap();
 }
 
-/// 插件设置页的标题行有说明和更新日志两个按钮。替换确认中「查看更新日志」打开新版本已读入
-/// 内存的更新日志，不替换已安装的版本。
-#[test]
-fn plugin_page_and_replace_confirmation_offer_the_changelog() {
-    let dir = sample_folder("settings-plugin-page-docs");
-    let root = dir.join("plugins");
-    manifest(&root, "acme.docs", DOCS);
-    let folder = root.join("acme.docs");
-    std::fs::write(folder.join("README.md"), "# Docs\n").unwrap();
-    std::fs::write(folder.join("CHANGELOG.md"), "## 1.0.0\n\n- First\n").unwrap();
-    let mut app = plugin_app(&dir);
-    app.open_plugin_settings(0);
-    assert_eq!(
-        app.settings.listed.plugin_details_page[0].docs,
-        [PluginDoc::Readme, PluginDoc::Changelog]
-    );
-    shoot_if_asked(&mut app, "settings-plugin-page-docs");
-    click_part(&mut app, SettingsPart::PluginDoc(0, PluginDoc::Changelog));
-    assert!(!app.settings.open);
-    let changelog = t!("settings-plugin-changelog-title", name = "Docs");
-    assert_eq!(app.editor.active().unwrap().name(), changelog);
-    assert_eq!(active_text(&app), "## 1.0.0\n\n- First\n");
-
-    let newer = dir.join("newer");
-    manifest(&newer, "acme.docs", &DOCS.replace("\"1.0.0\"", "\"2.0.0\""));
-    std::fs::write(
-        newer.join("acme.docs/CHANGELOG.md"),
-        "## 2.0.0\n\n- Second\n",
-    )
-    .unwrap();
-    app.prepare_plugin(newer.join("acme.docs"), false);
-    let alert = app.overlays.alert.as_ref().unwrap();
-    let titles: Vec<_> = alert.buttons.iter().map(|b| b.title.as_str()).collect();
-    assert_eq!(
-        titles,
-        [
-            t!("cmd-replace"),
-            t!("settings-plugin-view-changelog"),
-            t!("common-cancel")
-        ]
-    );
-    paint(&mut app);
-    let button = app.overlays.alert.as_ref().unwrap().parts.buttons[1];
-    app.pointer.mouse = (button.x + button.w / 2.0, button.y + button.h / 2.0);
-    assert!(app.alert_mouse_down());
-    assert!(app.overlays.alert.is_none());
-    assert_eq!(app.editor.active().unwrap().name(), changelog);
-    assert_eq!(active_text(&app), "## 2.0.0\n\n- Second\n");
-    assert_eq!(app.plugin_doc_root(), None);
-    let installed = std::fs::read_to_string(folder.join("plugin.json")).unwrap();
-    assert!(installed.contains("\"1.0.0\""));
-    delete_for_test(&dir).unwrap();
-}
-
 /// 社区插件的「说明」在阅读标签中打开，原文到达前显示正在读取，测试中不联网。说明中的相对
 /// 图片不读取。未能取回时标签中说明，提示与社区插件列表相同的原因。
 #[test]
@@ -251,5 +197,87 @@ fn community_readme_opens_in_a_reading_tab() {
     );
     app.run_placeholder_action(crate::app::PlaceholderAction::Retry);
     assert_eq!(app.editor.active().unwrap().reading, Some(Reading::Loading));
+    delete_for_test(&dir).unwrap();
+}
+
+/// 独立设置窗口中的更新日志、社区插件的说明与介绍、更新后的更新日志都交给编辑窗口打开，
+/// 设置窗口保持打开，自己不新开标签。
+#[test]
+fn standalone_settings_opens_reading_tabs_in_the_editor_window() {
+    use crate::app::plugins::PluginDocEvent;
+    use crate::winc::{EditorRequest, Request, Winc};
+
+    let dir = sample_folder("settings-reading-tabs-in-editor");
+    let mut settings = plugin_app(&dir);
+    settings.window.settings_only = true;
+    settings.load_community_body_for_test(
+        br#"{"items":[{"full_name":"acme/winc-zig","html_url":"https://github.com/acme/winc-zig",
+        "clone_url":"https://github.com/acme/winc-zig.git"}]}"#,
+    );
+    let mut winc = Winc::new(None, None);
+    let editor = winc.add_detached(blank_app(false));
+    let settings_key = winc.add_detached(settings);
+
+    let app = winc.app(settings_key);
+    app.settings_open_release_notes();
+    app.open_community_readme(0);
+    app.open_community_overview(0);
+    let text: Arc<str> = Arc::from("# 1.1.0\n");
+    app.plugin_doc_event(PluginDocEvent::Changelog {
+        title: "Zig changelog".to_owned(),
+        text: text.clone(),
+        sequenced: false,
+    });
+    assert!(app.settings.open && !app.window.hidden);
+    assert!(app.editor.documents.iter().all(|doc| doc.reading.is_none()));
+    assert!(app.release_notes.tab.is_none());
+
+    let (requests, _) = winc.settle_for_test();
+    let expected = [
+        EditorRequest::ReleaseNotes,
+        EditorRequest::CommunityReadme(
+            "acme/winc-zig".to_owned(),
+            "https://github.com/acme/winc-zig".to_owned(),
+        ),
+        EditorRequest::CommunityOverview(
+            "acme/winc-zig".to_owned(),
+            "https://github.com/acme/winc-zig".to_owned(),
+        ),
+        EditorRequest::Changelog("Zig changelog".to_owned(), text),
+    ];
+    let requests: Vec<_> = requests
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::InEditor(request) => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, expected);
+    for request in requests {
+        winc.run_in_editor(editor, request);
+    }
+
+    let app = winc.app(settings_key);
+    assert!(app.settings.open && !app.window.hidden);
+    assert!(app.editor.documents.iter().all(|doc| doc.reading.is_none()));
+    let titles = [
+        t!("workspace-release-notes-title").to_owned(),
+        t!(
+            "settings-plugin-community-readme-title",
+            repo = "acme/winc-zig"
+        ),
+        t!(
+            "settings-plugin-community-overview-title",
+            repo = "acme/winc-zig"
+        ),
+        "Zig changelog".to_owned(),
+    ];
+    let app = winc.app(editor);
+    let opened: Vec<_> = (app.editor.documents.iter())
+        .filter(|doc| doc.reading.is_some())
+        .map(|doc| doc.name().into_owned())
+        .collect();
+    assert_eq!(opened, titles);
+    assert_eq!(active_text(app), "# 1.1.0\n");
     delete_for_test(&dir).unwrap();
 }

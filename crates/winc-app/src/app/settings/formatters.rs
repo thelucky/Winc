@@ -400,7 +400,7 @@ impl App {
     /// 返回自动选择工具时用于判断项目在用什么工具的目录。
     ///
     /// 优先取已打开的目录；没有时取当前文件所在的目录，再没有则为 `/`。
-    pub(in crate::app) fn format_dir(&self) -> PathBuf {
+    pub(crate) fn format_dir(&self) -> PathBuf {
         self.editor
             .root()
             .map(Path::to_path_buf)
@@ -497,7 +497,10 @@ impl App {
             (None, Some((name, reason))) => {
                 let how = match reason {
                     Some(reason) => t!("format-tool-auto-reason", reason = reason.as_str()),
-                    None if always(name) => t!("format-tool-auto").to_owned(),
+                    None if always(name) => match self.program_installed(name) {
+                        Some(true) => t!("format-tool-auto-installed").to_owned(),
+                        _ => t!("format-tool-auto").to_owned(),
+                    },
                     None => t!("format-tool-auto-installed").to_owned(),
                 };
                 ((*name).to_owned(), how)
@@ -678,7 +681,7 @@ impl App {
             Setting::SaveTheme => return self.save_theme_import(false),
             Setting::ReplaceTheme => return self.save_theme_import(true),
             Setting::CancelTheme => return self.cancel_theme_import(),
-            Setting::AddAiHeader | Setting::AddHostEnv => {
+            Setting::AddAiHeader | Setting::AddRemoteEnv | Setting::AddHostEnv => {
                 return self.settings_start_editing(setting);
             }
             Setting::AddLanguage => (
@@ -790,6 +793,7 @@ impl App {
             }
             _ if setting.is_text_field() => return self.settings_start_editing(setting),
             Setting::Updates => return self.settings_check_updates(),
+            Setting::OpenConfig => return self.open_global_config(),
             Setting::ExportSettings => return self.pick(Pick::ExportSettings),
             Setting::ImportSettings => return self.pick(Pick::ImportSettings),
             Setting::Keymap => return self.open_keymap_menu_at(row.control),
@@ -930,7 +934,9 @@ impl App {
                     .map(|r| r.install.clone())
                     .unwrap_or_default();
                 let dir = self.format_dir();
-                self.close_settings();
+                if !self.is_settings_window() {
+                    self.close_settings();
+                }
                 self.show_install_guide(&tools, &dir);
             }
             _ => {}

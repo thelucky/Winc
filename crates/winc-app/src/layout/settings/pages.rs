@@ -152,7 +152,7 @@ impl SettingsPage {
                 }
                 sections.push(group(
                     t!("settings-group-settings-file"),
-                    vec![S::ExportSettings, S::ImportSettings],
+                    vec![S::OpenConfig, S::ExportSettings, S::ImportSettings],
                 ));
                 sections
             }
@@ -186,6 +186,7 @@ impl SettingsPage {
                         t!("settings-dark-theme"),
                         vec![S::DarkTheme, S::NewTheme(true)],
                     ),
+                    group(t!("settings-app-icon"), vec![S::AppIcon]),
                     group(
                         t!("settings-group-font"),
                         vec![S::UiFont, S::UiSize, S::FontWeight],
@@ -218,6 +219,7 @@ impl SettingsPage {
                         S::WholeLines,
                         S::AlignColumns,
                         S::DragAndDrop,
+                        S::WordSeparators,
                     ],
                 ),
                 group(
@@ -241,6 +243,7 @@ impl SettingsPage {
                 group(
                     t!("settings-group-brackets"),
                     vec![
+                        S::BracketColorization,
                         S::BracketGuides,
                         S::BracketGuidesHorizontal,
                         S::HighlightActiveBracketPair,
@@ -404,6 +407,7 @@ impl SettingsPage {
                         S::GitPath,
                         S::GitOpenWorktree,
                         S::GitLogPlacement,
+                        S::GitLogAllBranches,
                         S::GitScanDepth,
                         S::GitTrustAllRepositories,
                     ],
@@ -424,6 +428,7 @@ impl SettingsPage {
                         S::GitCombinedDiff,
                         S::DiffInline,
                         S::DiffCollapse,
+                        S::DiffIndentHeuristic,
                         S::GitInlineBlame,
                     ],
                 ),
@@ -464,12 +469,21 @@ impl SettingsPage {
                 ]
             }
             SettingsPage::Remote => {
+                let remote_env = listed.remote_env.iter().map(|&name| S::RemoteEnv(name));
                 let mut sections = vec![
                     group(
                         t!("settings-group-sign-in"),
                         vec![S::RemoteRememberPasswords],
                     ),
                     group(t!("settings-group-git"), vec![S::RemoteGitIdentity]),
+                    group(
+                        t!("settings-group-remote-defaults"),
+                        vec![S::RemoteServerDir],
+                    ),
+                    group(
+                        t!("settings-group-remote-env"),
+                        remote_env.chain([S::AddRemoteEnv]).collect(),
+                    ),
                 ];
                 // 打开的目录在远端主机上时列出这台主机的设置，标题中写明主机。
                 if let Some(host) = listed.remote_host {
@@ -551,6 +565,7 @@ impl SettingsPage {
                         S::Website,
                         S::Repository,
                         S::Community,
+                        S::Discord,
                         S::Sponsor,
                         S::License,
                     ],
@@ -589,9 +604,13 @@ impl Setting {
             | S::QuitOnLastWindowClose => SettingsPage::General,
             S::Proxy => SettingsPage::General,
             S::CheckUpdates => SettingsPage::About,
-            S::Theme | S::LightTheme | S::DarkTheme | S::UiFont | S::UiSize | S::FontWeight => {
-                SettingsPage::Appearance
-            }
+            S::Theme
+            | S::LightTheme
+            | S::DarkTheme
+            | S::AppIcon
+            | S::UiFont
+            | S::UiSize
+            | S::FontWeight => SettingsPage::Appearance,
             S::Zoom | S::StatusBar | S::Animations | S::SmoothScrolling | S::SystemTitleBar => {
                 SettingsPage::Appearance
             }
@@ -612,16 +631,19 @@ impl Setting {
             S::EditorLigatures | S::ItalicComments | S::WheelZoom | S::HttpResponseBeside => {
                 SettingsPage::Editor
             }
-            S::LineNumbers | S::WordWrap | S::EditorRulers => SettingsPage::Editor,
+            S::LineNumbers | S::WordWrap | S::EditorRulers | S::WordSeparators => {
+                SettingsPage::Editor
+            }
             S::AlignColumns => SettingsPage::Editor,
             S::Minimap
             | S::StickyScroll
             | S::RenderWhitespace
             | S::RenderLineEndings
             | S::RenderControlCharacters => SettingsPage::Editor,
-            S::BracketGuides | S::BracketGuidesHorizontal | S::HighlightActiveBracketPair => {
-                SettingsPage::Editor
-            }
+            S::BracketColorization
+            | S::BracketGuides
+            | S::BracketGuidesHorizontal
+            | S::HighlightActiveBracketPair => SettingsPage::Editor,
             S::UnsavedChanges | S::InlineDiagnostics | S::ColorDecorators => SettingsPage::Editor,
             S::HoverAbove => SettingsPage::Editor,
             S::WholeLines | S::CursorStyle | S::SmoothCaret => SettingsPage::Editor,
@@ -700,11 +722,14 @@ impl Setting {
             | S::GitConfirmCommitAll
             | S::GitTree
             | S::DiffInline
-            | S::DiffCollapse => SettingsPage::Git,
+            | S::DiffCollapse
+            | S::DiffIndentHeuristic => SettingsPage::Git,
             S::GitCombinedDiff | S::GitScanDepth => SettingsPage::Git,
-            S::GitInlineBlame | S::GitPullMode | S::GitConfirmPush | S::GitAutoFetch => {
-                SettingsPage::Git
-            }
+            S::GitInlineBlame
+            | S::GitPullMode
+            | S::GitConfirmPush
+            | S::GitAutoFetch
+            | S::GitLogAllBranches => SettingsPage::Git,
             S::GitCommitHistory | S::GitLineCounts => SettingsPage::Git,
             S::GitRememberCredentials | S::GitTrustAllRepositories => SettingsPage::Git,
             S::GitGenerateCommitMessage
@@ -719,7 +744,7 @@ impl Setting {
             | S::AiHeader(_)
             | S::AddAiHeader => SettingsPage::Ai,
             S::ExplorerMenu | S::FileAssociations => SettingsPage::General,
-            S::ExportSettings | S::ImportSettings => SettingsPage::General,
+            S::OpenConfig | S::ExportSettings | S::ImportSettings => SettingsPage::General,
             S::InstallPlugin
             | S::PluginSearch
             | S::PluginUpdateAll
@@ -762,11 +787,17 @@ impl Setting {
             | S::LspModule
             | S::PluginsModule => SettingsPage::Modules,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
-            S::HostShell | S::HostServerDir | S::HostEnv(_) | S::AddHostEnv => SettingsPage::Remote,
+            S::RemoteServerDir
+            | S::RemoteEnv(_)
+            | S::AddRemoteEnv
+            | S::HostShell
+            | S::HostServerDir
+            | S::HostEnv(_)
+            | S::AddHostEnv => SettingsPage::Remote,
             S::Version | S::Updates | S::ReleaseNotes | S::Website | S::Repository => {
                 SettingsPage::About
             }
-            S::Community | S::Sponsor | S::License => SettingsPage::About,
+            S::Community | S::Discord | S::Sponsor | S::License => SettingsPage::About,
             S::Keymap | S::KeyMatches | S::KeySearch => SettingsPage::Keys,
         }
     }

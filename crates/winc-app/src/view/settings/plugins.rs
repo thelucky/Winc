@@ -145,7 +145,13 @@ pub(super) fn draw_toolbar(
     clip: Rect,
 ) -> Option<Rect> {
     let focused = app.focus == Focus::PluginSearch;
-    let area = draw_search_box(app, frame, plugin_search_rect(row), focused);
+    let area = draw_search_box(
+        app,
+        frame,
+        plugin_search_rect(row),
+        app.palette.editor_bg,
+        focused,
+    );
     let mut field = std::mem::take(&mut app.settings.plugin_query);
     let caret = crate::view::draw_form_field(
         app,
@@ -199,12 +205,7 @@ pub(super) fn draw_breadcrumb(
 ) {
     let p = &*app.palette;
     let header = layout.header;
-    let clip = Rect::new(
-        header.x,
-        header.y,
-        (layout.close.x - header.x).max(0.0),
-        header.h,
-    );
+    let clip = SettingsLayout::breadcrumb_clip(header, layout.close);
     let focused = app.settings.keyboard
         && app.focus == Focus::Settings
         && app.settings.selected == Setting::PluginBreadcrumb;

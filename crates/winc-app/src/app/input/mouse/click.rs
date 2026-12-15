@@ -35,7 +35,7 @@ impl App {
         let (x, y) = self.pointer.mouse;
         matches!(
             self.target_at(x, y),
-            Target::NoticeButton(_)
+            Target::NoticeButton(..)
                 | Target::NoticeClose(_)
                 | Target::TreeTool(_)
                 | Target::SidebarButton
@@ -52,6 +52,7 @@ impl App {
 
     /// 左键松开：按下时留待松开的按钮，鼠标仍在同一个按钮上才执行。
     pub(in crate::app) fn release_button(&mut self) {
+        self.release_color_picker();
         let Some((px, py)) = self.pointer.deferred_press.take() else {
             return;
         };
@@ -70,7 +71,7 @@ impl App {
             target,
             Target::Blocked
                 | Target::Notice(_)
-                | Target::NoticeButton(_)
+                | Target::NoticeButton(..)
                 | Target::NoticeClose(_)
                 | Target::LspFix
                 | Target::LspCopy
@@ -264,6 +265,31 @@ impl App {
         if self.terminal.rename.is_some() && self.field_at(x, y) != Some(Focus::TerminalRename) {
             self.finish_terminal_rename(true);
         }
+        if self.tabs.rename.is_some() && self.field_at(x, y) != Some(Focus::TabRename) {
+            self.finish_tab_rename(true);
+        }
+        if self.overlays.color_picker.is_some() {
+            if button == MouseButton::Left && self.press_color_picker(x, y) {
+                return;
+            }
+            if button != MouseButton::Left {
+                self.close_color_picker(false);
+            }
+        }
+        if self.preview.table_layout.filter_popover.is_some() {
+            if button == MouseButton::Left && self.press_table_filter(x, y) {
+                return;
+            }
+            if button != MouseButton::Left {
+                self.close_table_filter();
+            }
+        }
+        if self.git.log.refs_popover.is_some() && button == MouseButton::Left {
+            let double = self.click_count(x, y) == 2;
+            if self.click_log_refs_popover(x, y, double) {
+                return;
+            }
+        }
 
         // 终端网格上的中键、右键：程序要了鼠标时上报给它（左键在下面按部件分发时处理）。网格被
         // 辅助栏的「搜索」标签、在文件中查找的对话框等部件遮挡时不上报。
@@ -308,6 +334,21 @@ impl App {
             return;
         }
 
+        // 中键点 Git 面板的标签：关闭它，与编辑区、终端面板的标签相同。
+        if button == MouseButton::Middle
+            && self.git_panel_shown()
+            && let Some(&(_, hit)) =
+                (self.hits.git_panel.iter()).find(|(rect, _)| rect.contains(x, y))
+        {
+            match hit {
+                PanelHit::Tab(i) | PanelHit::Close(i) => {
+                    self.close_panel_log(i);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // 中键点终端的标签：关闭它，与编辑区的标签相同。
         if button == MouseButton::Middle
             && let Some(&(_, hit)) =
@@ -350,6 +391,9 @@ impl App {
             {
                 return;
             }
+            if self.right_click_table_header(x, y) {
+                return;
+            }
             self.context_click(x, y);
             return;
         }
@@ -378,16 +422,27 @@ impl App {
             self.click_plugin_input(x, y);
             return;
         }
-        // 设置浮层位于最上层，打开时所有点击都先交给它。
-        if self.settings.open {
-            self.click_settings(x, y);
-            return;
-        }
+        // 表单可能覆盖独立设置页，点击取消或重试时不能触发下方的设置项。
         if self.overlays.form_dialog.is_some() {
             self.click_form_dialog(x, y);
             return;
         }
-
+        if self.settings.open {
+            if self.is_settings_window() {
+                if let Some(direction) = self.resize_edge_at(x, y) {
+                    if let Some(window) = &self.window.handle {
+                        let _ = window.drag_resize_window(direction);
+                    }
+                    return;
+                }
+                if let Some(control) = self.window_control_at(x, y) {
+                    self.pointer.control_pressed = Some(control);
+                    return;
+                }
+            }
+            self.click_settings(x, y);
+            return;
+        }
         // 全屏查看的图位于编辑区上层，落在其范围内的点击只由查看器处理。
         if self.diagram_view_mouse_down(x, y) {
             return;
@@ -436,7 +491,15 @@ impl App {
             | Target::BlameCard
             | Target::BlameOpen(_)
             | Target::None => {}
-            Target::NoticeButton(id) => self.run_notice_action(id),
+            Target::NoticeButton(id, crate::app::NoticeButton::Primary) => {
+                self.run_notice_action(id)
+            }
+            Target::NoticeButton(id, crate::app::NoticeButton::Secondary) => {
+                self.secondary_notice_action(id)
+            }
+            Target::NoticeButton(id, crate::app::NoticeButton::MoveOptions) => {
+                self.fix_config_notice(id)
+            }
             Target::NoticeClose(id) => self.close_notice(id),
             Target::Change(target) => self.press_change(target),
             Target::Merge(target) => self.press_merge(target),
@@ -464,7 +527,12 @@ impl App {
                 self.click_panel(x, y);
             }
             Target::Prompt => {
-                self.set_focus(Focus::Prompt);
+                let focus = if self.field_at(x, y) == Some(Focus::TabRename) {
+                    Focus::TabRename
+                } else {
+                    Focus::Prompt
+                };
+                self.set_focus(focus);
                 self.click_field(x, y);
             }
             Target::Search => self.click_search(x, y),
@@ -507,6 +575,7 @@ impl App {
                 }
             }
             Target::PdfThumb(to) => self.scroll_pdf_to(to),
+            Target::GifToggle => self.toggle_gif(),
             Target::PdfTool(tool) => self.press_pdf_tool(tool),
             Target::LatexStatus => self.open_latex_problems(),
             Target::LatexProblem(line) => self.go_to_latex_problem_line(line),
@@ -527,6 +596,18 @@ impl App {
                     self.close_tab(index);
                 } else {
                     let preview = self.preview_index() == Some(index);
+                    let was_active = self.editor.active == Some(index);
+                    let can_rename = !double
+                        && !preview
+                        && was_active
+                        && self.window.focused
+                        && self.pointer.modifiers.is_empty()
+                        && self
+                            .editor
+                            .documents
+                            .get(index)
+                            .is_some_and(App::can_rename_tab);
+                    self.tabs.rename_pending = can_rename.then_some(id).flatten();
                     self.pointer.pressed_tab = id;
                     self.press_tab(index, (x, y));
                     if double && preview {
@@ -572,6 +653,10 @@ impl App {
                 let double = self.click_count(x, y) == 2;
                 self.press_log_author_edge(x, double);
             }
+            Target::Log(crate::app::git::log::LogTarget::RefsEdge) => {
+                let double = self.click_count(x, y) == 2;
+                self.press_log_refs_edge(x, double);
+            }
             Target::Log(crate::app::git::log::LogTarget::Divider) => {
                 // 双击回到默认宽度。
                 if self.click_count(x, y) == 2 {
@@ -615,6 +700,20 @@ impl App {
                     _ => {}
                 }
             }
+            Target::Log(target @ crate::app::git::log::LogTarget::RefBadge(row, idx)) => {
+                match self.click_count(x, y) {
+                    1 => self.press_log(target),
+                    2 => self.checkout_log_ref(row, idx),
+                    _ => {}
+                }
+            }
+            Target::Log(target @ crate::app::git::log::LogTarget::CopyRef(idx)) => {
+                match self.click_count(x, y) {
+                    1 => self.press_log(target),
+                    2 => self.checkout_selected_log_ref(idx),
+                    _ => {}
+                }
+            }
             Target::Log(target) => {
                 let count = self.click_count(x, y);
                 self.press_log(target);
@@ -622,17 +721,15 @@ impl App {
                 if let (
                     2,
                     crate::app::git::log::LogTarget::Row(row)
-                    | crate::app::git::log::LogTarget::Avatar(row)
-                    | crate::app::git::log::LogTarget::Refs(row),
+                    | crate::app::git::log::LogTarget::Dot(row)
+                    | crate::app::git::log::LogTarget::Avatar(row),
                 ) = (count, target)
                 {
                     self.open_log_row_first_file(row);
                 }
             }
-            // 按住 `⌥` 点击最近的目录时在新窗口中打开，与项目菜单中 `⌥` 的含义保持统一。
-            Target::Start(crate::app::StartAction::Recent(i))
-                if self.pointer.modifiers.alt_key() =>
-            {
+            // 按住 `⌘`/`Ctrl` 或 `⌥` 点击最近的目录时临时在新窗口中打开，不修改默认打开方式。
+            Target::Start(crate::app::StartAction::Recent(i)) if self.new_window_held() => {
                 self.open_recent_in_new_window(i);
             }
             Target::Start(action) => self.run_start_action(action),

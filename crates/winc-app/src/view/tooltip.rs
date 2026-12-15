@@ -18,11 +18,12 @@ use crate::app::{COMMIT_ROW, CommitTarget, HistoryTarget, ResultRow};
 /// 下方并水平居中；下方放不下时（状态栏上的按钮）改在上方；概览标尺上的提示位于标尺左侧。
 pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
     // 停留时间不足时不拼接提示文字，也不查找命中框。
+    let delay = app.tooltip_delay();
     let rested = app
         .overlays
         .tooltip
         .since
-        .is_some_and(|since| since.elapsed() >= TOOLTIP_DELAY);
+        .is_some_and(|since| since.elapsed() >= delay);
     let mut language = None;
     if !matches!(app.pointer.hover, Hover::LspDiagnostic(_)) {
         app.lsp_note_pointer_card(None);
@@ -93,7 +94,11 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
         Hover::RulerChange(_) | Hover::MarkdownInsert(..) => TipPlace::Beside,
         // 列表的一行：提示从开始悬停时鼠标的位置开始。
         Hover::Log(
-            LogTarget::Row(_) | LogTarget::Refs(_) | LogTarget::BranchRow(_) | LogTarget::File(_),
+            LogTarget::Row(_)
+            | LogTarget::RefBadge(..)
+            | LogTarget::RefsMore(_)
+            | LogTarget::BranchRow(_)
+            | LogTarget::File(_),
         )
         | Hover::TreeRow(_)
         | Hover::Result(_)
@@ -192,7 +197,14 @@ fn button_tip(app: &App) -> Option<(Rect, String)> {
     Some(match app.pointer.hover {
         Hover::Search(button) => (app.layout.search_parts().rect(button), button.label()),
         Hover::TreeTool(tool) => match app.hits.tree_tools.iter().find(|(_, t)| *t == tool) {
-            Some(&(button, _)) => (button, tool.label().to_owned()),
+            Some(&(button, _)) => {
+                let action = match tool {
+                    crate::layout::TreeTool::NewFile => Some(Action::NewFileInCurrentFolder),
+                    crate::layout::TreeTool::CollapseAll => Some(Action::CollapseAllFolders),
+                    _ => None,
+                };
+                (button, crate::layout::with_key(tool.label(), action))
+            }
             None => return None,
         },
         Hover::TreeMore => (
@@ -202,6 +214,15 @@ fn button_tip(app: &App) -> Option<(Rect, String)> {
         Hover::SidebarButton => (
             app.layout.sidebar_button,
             crate::layout::with_key(t!("cmd-toggle-sidebar"), Some(Action::ToggleSidebar)),
+        ),
+        Hover::GifToggle => (
+            app.hits.gif_toggle,
+            if app.gif_playing()? {
+                t!("preview-gif-pause")
+            } else {
+                t!("preview-gif-play")
+            }
+            .to_owned(),
         ),
         Hover::Browser => (app.layout.browser, t!("preview-browser-open").to_owned()),
         Hover::RunFile => (
@@ -335,10 +356,29 @@ fn log_tip(app: &App) -> Option<(Rect, String)> {
                 _ => return None,
             }
         }
-        // 日志列表中截短或合并的引用：提示全部名称。
-        Hover::Log(target @ crate::app::git::log::LogTarget::Refs(i)) => {
+        // 日志列表中名称被截短的单个引用徽章：提示完整名称。
+        Hover::Log(target @ crate::app::git::log::LogTarget::RefBadge(i, idx)) => {
+            if !app.git.log.truncated_badges.contains(&(i, idx)) {
+                return None;
+            }
             let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
             let commit = app.log_view()?.commits.get(i)?;
+            let (r, remote) = *commit.labels().get(idx)?;
+            (hit.0, r.label(remote))
+        }
+        // 日志列表中收起的「+N」引用：弹窗未打开时提示全部名称。
+        Hover::Log(target @ crate::app::git::log::LogTarget::RefsMore(i)) => {
+            let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
+            let commit = app.log_view()?.commits.get(i)?;
+            if app
+                .git
+                .log
+                .refs_popover
+                .as_ref()
+                .is_some_and(|p| p.oid == commit.oid)
+            {
+                return None;
+            }
             let names: Vec<String> = (commit.labels().into_iter())
                 .map(|(r, remote)| r.label(remote))
                 .collect();
@@ -385,13 +425,13 @@ fn log_tip(app: &App) -> Option<(Rect, String)> {
                 .log
                 .iter()
                 .find(|(_, t)| *t == LogTarget::BranchRow(i));
-            let row = app.log_branch_rows().into_iter().nth(i);
-            let name = match row {
+            let rows = app.log_branch_rows();
+            let name = match rows.get(i) {
                 Some(BranchRow::Branch { index, .. }) => {
-                    app.git.branches.get(index).map(|b| b.name.clone())
+                    app.git.branches.get(*index).map(|b| b.name.clone())
                 }
-                Some(BranchRow::Tag(index)) => app.git.tags.get(index).cloned(),
-                Some(BranchRow::Folder { path, .. }) => Some(path),
+                Some(BranchRow::Tag(index)) => app.git.tags.get(*index).cloned(),
+                Some(BranchRow::Folder { path, .. }) => Some(path.clone()),
                 _ => None,
             };
             match (hit, name) {
@@ -650,7 +690,11 @@ pub(in crate::view) fn language_anchor(app: &App, at: usize) -> Option<Rect> {
     if !app.layout.text.contains(x, y + app.fonts.line_height / 2.0) {
         return None;
     }
-    Some(Rect::new(x, y, app.metrics.cell, app.fonts.line_height))
+    let width = app
+        .anchor_point(at + 1)
+        .filter(|&(right, top)| top == y && right > x)
+        .map_or(app.metrics.cell, |(right, _)| right - x);
+    Some(Rect::new(x, y, width, app.fonts.line_height))
 }
 
 /// 根据代码块围栏语言或当前文档语言解析词法高亮规则。

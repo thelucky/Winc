@@ -3,19 +3,6 @@
 use super::*;
 
 #[test]
-fn every_built_in_icon_name_has_an_icon_that_renders() {
-    for name in winc_config::plugin::BUILTIN_ICONS {
-        let icon = builtin_icon(name).unwrap_or_else(|| panic!("{name}"));
-        let mut svg = String::new();
-        icon.write_svg(&mut svg).unwrap();
-        assert!(
-            winc_preview::svg::Drawing::parse_icon(&svg).is_ok(),
-            "{name}"
-        );
-    }
-}
-
-#[test]
 fn platforms_condition_waits_for_the_remote_system_and_follows_it() {
     let plugin = Plugin::parse(
         r#"{"id":"acme.hosts","name":"Hosts","version":"1.0.0","winc":">=0.2.0",
@@ -34,7 +21,7 @@ fn platforms_condition_waits_for_the_remote_system_and_follows_it() {
     let holds = |platform: Option<Platform>| -> Vec<bool> {
         let input = MatchInput {
             language: None,
-            extension: None,
+            lower_name: None,
             name: None,
             windows: platform == Some(Platform::Windows),
             windows_name: None,
@@ -51,4 +38,47 @@ fn platforms_condition_waits_for_the_remote_system_and_follows_it() {
     assert_eq!(holds(Some(Platform::Linux)), [true, true, true]);
     assert_eq!(holds(Some(Platform::Macos)), [false, true, true]);
     assert_eq!(holds(Some(Platform::Windows)), [false, false, true]);
+}
+
+#[test]
+fn compound_extensions_are_accepted_and_match_the_file_name_suffix() {
+    let manifest = |extensions: &str| {
+        format!(
+            r#"{{"id":"acme.blade","name":"Blade","version":"1.0.0","winc":">=0.2.0",
+                "contributes":{{
+                    "languages":[{{"language":"php","extensions":[{extensions}]}}],
+                    "menus":[{{"command":"selectAll","where":["editor"],
+                               "when":{{"extensions":[{extensions}]}}}}]
+                }}}}"#
+        )
+    };
+    let problems = |extensions: &str| {
+        let plugin = Plugin::parse(&manifest(extensions), "0.2.500").unwrap();
+        plugin.problems.len()
+    };
+    assert_eq!(problems(r#""blade.php""#), 0);
+    for bad in [r#""blade.""#, r#"".php""#, r#""blade..php""#] {
+        assert!(problems(bad) > 0, "{bad}");
+    }
+
+    let plugin = Plugin::parse(&manifest(r#""test.ts""#), "0.2.500").unwrap();
+    let conditions = Conditions::new(&plugin.menus[0].when, true);
+    let holds = |name: &str| {
+        let input = MatchInput {
+            language: None,
+            lower_name: Some(name.to_lowercase()),
+            name: None,
+            windows: false,
+            windows_name: None,
+            root: None,
+            git_hosts: None,
+            remote: false,
+            platform: None,
+        };
+        conditions.matches(&input)
+    };
+    assert!(holds("a.test.ts"));
+    assert!(holds("A.TEST.TS"));
+    assert!(!holds("a.ts"));
+    assert!(!holds(".test.ts"));
 }

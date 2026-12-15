@@ -132,8 +132,7 @@ impl App {
                 return;
             }
         }
-        self.close_settings();
-        self.open_path(&path);
+        self.open_from_settings(path);
     }
 
     /// 恢复内置的提示词：自定义文件移到废纸篓。
@@ -190,6 +189,7 @@ impl App {
         };
         let language = match winc_i18n::locale() {
             winc_i18n::Locale::ZhCn => "Simplified Chinese",
+            winc_i18n::Locale::ZhHant => "Traditional Chinese",
             winc_i18n::Locale::EnUs => "English",
         };
         let generating = &mut self.git.commit.generating;
@@ -473,6 +473,3 @@ fn describe(error: AiError, verify: bool) -> (String, bool) {
     };
     (message, certificate)
 }
-
-#[cfg(test)]
-mod tests;

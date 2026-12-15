@@ -58,6 +58,8 @@ pub enum Hover {
     ),
     /// Markdown 预览左侧的标题指示条或展开的标题列表。
     MarkdownToc(crate::app::preview::markdown::TocTarget),
+    /// 图片标签右下角的 GIF 播放与暂停按钮。
+    GifToggle,
     /// PDF 预览右下角工具栏上的按钮。
     PdfTool(crate::app::preview::pdf::PdfTool),
     /// LaTeX 预览右上角的编译状态（有错误时）。
@@ -133,7 +135,7 @@ pub enum Hover {
     /// 提示条，参数是提示的编号。
     Notice(u64),
     /// 提示条上的按钮，参数是提示的编号。
-    NoticeButton(u64),
+    NoticeButton(u64, crate::app::NoticeButton),
     /// 提示条上的关闭按钮，参数是提示的编号。
     NoticeClose(u64),
     /// 冲突卡片上的按钮。
@@ -204,6 +206,7 @@ impl Hover {
                 | Hover::Tab(..)
                 | Hover::TabList
                 | Hover::Preview(_)
+                | Hover::GifToggle
                 | Hover::Browser
                 | Hover::RunFile
                 | Hover::PluginButton(..)
@@ -221,6 +224,7 @@ impl Hover {
                         | PanelButton::Tool(_)
                         | PanelButton::Details
                         | PanelButton::Expand
+                        | PanelButton::History
                         | PanelButton::Case
                         | PanelButton::Word
                         | PanelButton::Regex
@@ -249,7 +253,8 @@ impl Hover {
                         | git::log::LogTarget::DetailsToggle
                         | git::log::LogTarget::FilesFoldAll
                         | git::log::LogTarget::Avatar(_)
-                        | git::log::LogTarget::Refs(_)
+                        | git::log::LogTarget::RefBadge(..)
+                        | git::log::LogTarget::RefsMore(_)
                         | git::log::LogTarget::CopyRef(_)
                         | git::log::LogTarget::Row(_)
                         | git::log::LogTarget::File(_)
@@ -265,6 +270,7 @@ impl Hover {
                         | PickerPart::Push
                         | PickerPart::Fetch
                         | PickerPart::DockPlaces
+                        | PickerPart::ConfigureShortcut(_)
                 )
                 | Hover::Combined(
                     git::combined::CombinedHit::OpenFile(_)

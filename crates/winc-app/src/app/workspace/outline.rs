@@ -180,6 +180,17 @@ impl Default for OutlineState {
     }
 }
 
+impl OutlineState {
+    /// 恢复目录现场中记录的大纲展开状态与高度，不播过渡动画。
+    pub(in crate::app) fn restore(&mut self, open: bool, height: f32) {
+        self.open = open;
+        self.motion = None;
+        if height > 0.0 {
+            self.height = height;
+        }
+    }
+}
+
 /// 记录收起状态时区分文档的键。
 ///
 /// 已保存的文件按路径区分，关闭后重新打开、重新启动后仍能对应；未保存过的文档按文档标识区分。
@@ -363,17 +374,40 @@ impl App {
         }
         self.relayout();
         self.sync_outline(Instant::now());
+        self.remember_session();
         self.request_redraw();
     }
 
-    /// 切到文件视图并展开大纲，焦点交给大纲（`⌘7`）；大纲在设置中关闭时只在状态栏说明。
+    /// 切换大纲的显示与隐藏（`⌘7` / `Alt+7`）：未显示时展开并聚焦大纲，已显示时收起大纲；
+    /// 大纲在设置中关闭时只在状态栏说明。
     pub(in crate::app) fn show_outline(&mut self) {
         if self.config.outline == Some(false) {
             self.flash(t!("workspace-outline-off"));
             return;
         }
         if self.outline_docked() {
-            return self.show_outline_tab();
+            if self.outline_tab_shown() {
+                let dock = self.aux_tab_dock(AuxTab::Outline);
+                self.set_dock_open(dock, false);
+                if self.focus == Focus::Outline {
+                    self.set_focus(Focus::Editor);
+                }
+                self.relayout();
+                self.request_redraw();
+            } else {
+                self.show_outline_tab();
+            }
+            return;
+        }
+        if self.panels.sidebar.visible
+            && self.panels.sidebar.view == SidebarView::Files
+            && self.panels.outline.open
+        {
+            self.toggle_outline_section();
+            if self.focus == Focus::Tree {
+                self.set_focus(Focus::Editor);
+            }
+            return;
         }
         self.set_sidebar_view(SidebarView::Files);
         if !self.panels.sidebar.visible {

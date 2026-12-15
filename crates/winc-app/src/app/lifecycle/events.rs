@@ -3,8 +3,8 @@
 use winc_config::WindowFrame;
 
 use super::placement::{
-    DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, place, place_default, screens,
-    window_position,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, place, place_default, place_settings,
+    screens, window_position,
 };
 use super::*;
 
@@ -27,38 +27,69 @@ impl ApplicationHandler<UserEvent> for App {
         let scale = screen.map_or(1.0, |screen| screen.scale_factor() as f32);
         self.request_wallpaper(((expected.0 as f32, expected.1 as f32), scale));
 
-        let title = (self.window_title()).unwrap_or_else(|| crate::layout::PRODUCT_NAME.to_owned());
-        let saved = self.saved_window_frame();
-        // 从已有窗口打开的新窗口使用记录的大小（没有记录时使用默认大小），位置相对来源窗口向
-        // 右下方偏移。偏移后的位置与记录的位置都按当前显示器校验，不在任何显示器上时由系统决定。
-        let cascade = self.opening.cascade.take().map(|(at, scale)| WindowFrame {
-            position: Some(at),
-            scale,
-            maximized: false,
-            ..saved.unwrap_or(WindowFrame {
-                position: None,
-                width: DEFAULT_WIDTH,
-                height: DEFAULT_HEIGHT,
+        let (title, saved, frame, width, height, min_w, min_h) = if self.is_settings_window() {
+            let zoom = self.zoom();
+            let (min_w, min_h) = super::appearance::settings_window_min(zoom);
+            let default = (
+                (f64::from(crate::theme::SETTINGS_W) * f64::from(zoom)).round(),
+                (f64::from(crate::theme::SETTINGS_H) * f64::from(zoom)).round(),
+            );
+            let saved = self.saved_window_frame();
+            let parent = self.opening.parent_bounds.take();
+            let screens = screens(event_loop);
+            let (placed_frame, placed) =
+                place_settings(saved, parent, default, (min_w, min_h), &screens);
+            (
+                winc_i18n::t!("settings-title").to_owned(),
+                saved,
+                placed_frame.map(|f| (f, placed.position)),
+                placed.width,
+                placed.height,
+                min_w,
+                min_h,
+            )
+        } else {
+            let title =
+                (self.window_title()).unwrap_or_else(|| crate::layout::PRODUCT_NAME.to_owned());
+            let saved = self.saved_window_frame();
+            // 从已有窗口打开的新窗口使用记录的大小（没有记录时使用默认大小），位置相对来源窗口向
+            // 右下方偏移。偏移后的位置与记录的位置都按当前显示器校验，不在任何显示器上时由系统决定。
+            let cascade = self.opening.cascade.take().map(|(at, scale)| WindowFrame {
+                position: Some(at),
                 scale,
-                maximized: false,
-            })
-        });
-        let frame = cascade.or(saved);
-        let screens = screens(event_loop);
-        let placed = frame.map_or_else(|| place_default(&screens), |f| place(&f, &screens));
-        let (width, height) = (placed.width, placed.height);
+                ..saved.unwrap_or(WindowFrame {
+                    position: None,
+                    width: DEFAULT_WIDTH,
+                    height: DEFAULT_HEIGHT,
+                    scale,
+                    maximized: false,
+                })
+            });
+            let frame = cascade.or(saved);
+            let screens = screens(event_loop);
+            let placed = frame.map_or_else(|| place_default(&screens), |f| place(&f, &screens));
+            (
+                title,
+                saved,
+                frame.map(|f| (f, placed.position)),
+                placed.width,
+                placed.height,
+                MIN_WIDTH,
+                MIN_HEIGHT,
+            )
+        };
         // 建窗口之前能定下的外观；X11、Wayland 上总能定下。
         let theme = forced_theme(&self.theme_choice).or_else(|| self.system_theme());
         let mut attributes = Window::default_attributes()
             .with_title(&title)
             .with_inner_size(LogicalSize::new(width, height))
-            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_theme(theme)
             .with_visible(false);
-        if let Some(frame) = frame {
+        if let Some((frame, position)) = frame {
             // Windows 上窗口在遮蔽之后最大化（见下文 `show_cloaked`）。
             attributes = attributes.with_maximized(frame.maximized && cfg!(not(windows)));
-            if let Some(at) = placed.position {
+            if let Some(at) = position {
                 attributes = attributes.with_position(window_position(at, frame.scale));
             }
         }
@@ -140,7 +171,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.window.corners_supported,
                 self.window.controls,
             );
-            let maximized = frame.is_some_and(|frame| frame.maximized);
+            let maximized = frame.is_some_and(|(frame, _)| frame.maximized);
             self.window.cloaked = crate::windows::show_cloaked(&window, maximized);
         }
 
@@ -199,6 +230,10 @@ impl ApplicationHandler<UserEvent> for App {
         let renderer = FrameRenderer::unpooled(renderer);
         self.frame.renderer = Some(renderer);
         self.window.handle = Some(window.clone());
+        // 默认的款式就是可执行文件和应用包自带的图标，不必再设置。
+        if self.app_icon() != winc_config::AppIcon::default() {
+            self.apply_window_icon();
+        }
         self.start_setup_intro();
         self.note_window_frame();
         window.set_ime_allowed(true);
@@ -380,7 +415,11 @@ impl App {
                 // Animation 事务提交。在此同步绘制，新画面在同一事务中提交；只标记待重绘则绘制推迟
                 // 到之后的事件循环，其间显示固定在左上角的上一帧画面。
                 self.request_redraw();
-                self.redraw();
+                // Wayland 上改由随后的 `RedrawRequested` 绘制：它在合成器发出帧回调之后才送达，
+                // 窗口被遮挡时不会在这里等合成器释放缓冲。
+                if !self.waits_for_callback() {
+                    self.redraw();
+                }
             }
             WindowEvent::ThemeChanged(theme) => self.system_theme_changed(theme),
             WindowEvent::Focused(focused) => {
@@ -520,6 +559,9 @@ impl App {
         if self.terminal.rename.is_some() && self.focus != Focus::TerminalRename {
             self.finish_terminal_rename(true);
         }
+        if self.tabs.rename.is_some() && self.focus != Focus::TabRename {
+            self.finish_tab_rename(true);
+        }
         let prompt = self.panels.name_input.is_some() || self.bars.goto_input.is_some();
         if self.focus == Focus::Prompt && !prompt {
             self.focus = Focus::Tree;
@@ -549,6 +591,7 @@ impl App {
         if !focused {
             self.cancel_touch();
             self.set_recording(false);
+            self.frame.after_paint = None;
         }
 
         if focused {
@@ -605,6 +648,8 @@ impl App {
             }
             UserEvent::Lsp(wake) => self.poll_lsp(Some(wake)),
             UserEvent::LspTask(task) => self.lsp_task(*task),
+            UserEvent::LspInstallChecked(result) => self.lsp_installed(&result),
+            UserEvent::ConfigChecked(id, checked) => self.config_checked(id, checked, false),
             UserEvent::FilesChanged => self.files_changed(),
             UserEvent::GitQuestion => self.poll_git_questions(),
             UserEvent::RemoteQuestion => self.poll_remote_questions(),
@@ -699,7 +744,9 @@ impl App {
             },
             UserEvent::CloseConfirmed(ok) => self.close_confirmed(ok),
             UserEvent::ClearRecent => self.clear_recent(),
-            UserEvent::StateStored(request, state) => self.state_stored(request, *state),
+            UserEvent::StateStored(request, state, lsp_ticket) => {
+                self.state_stored(request, *state, lsp_ticket);
+            }
             UserEvent::LatexRc(approved) => {
                 let (doc, dir, text) = *approved;
                 self.latex_rc_approved(doc, &dir, &text);
@@ -786,7 +833,7 @@ impl App {
                 self.copy_finished(&copying);
                 self.copied_into_tree(copies, failures);
             }
-            UserEvent::Reopen => self.show_window(),
+            UserEvent::Reopen => self.reopen_window(),
             #[cfg(target_os = "macos")]
             UserEvent::OfferMoveToApplications => self.offer_move_to_applications(),
             #[cfg(target_os = "macos")]
@@ -859,6 +906,8 @@ impl App {
             UserEvent::ReopenEncoding(id, encoding) => self.reopen_with_encoding(id, encoding),
             UserEvent::ShowHex(id) => self.show_hex_now(id),
             UserEvent::ImageReady => self.poll_images(),
+            // 帧由定时处理统一接收，暂停期间无需重绘。
+            UserEvent::GifReady => {}
             UserEvent::Terminal => self.poll_terminal(),
         }
     }
@@ -917,6 +966,7 @@ impl App {
         earliest(&mut wake, held);
         let mapping = self.vim_tick(now);
         earliest(&mut wake, mapping);
+        earliest(&mut wake, self.gif_tick(now));
         let pdf_tools = self.pdf_tools_tick(now);
         earliest(&mut wake, pdf_tools);
         let copied = self.markdown_copied_tick(now);
@@ -957,11 +1007,8 @@ impl App {
             }
         }
 
-        let tooltip_at = self
-            .overlays
-            .tooltip
-            .since
-            .map(|since| since + TOOLTIP_DELAY);
+        let delay = self.tooltip_delay();
+        let tooltip_at = self.overlays.tooltip.since.map(|since| since + delay);
 
         if self.pointer.hover.has_tooltip() && !self.overlays.tooltip.shown {
             let show = tooltip_at.is_none_or(|at| now >= at);
@@ -1048,6 +1095,7 @@ impl App {
         earliest(&mut wake, self.changes_tick(now));
 
         earliest(&mut wake, self.git_status_tick(now));
+        earliest(&mut wake, self.git_coalesce_tick(now));
 
         earliest(&mut wake, self.sync_outline(now));
 
@@ -1067,6 +1115,8 @@ impl App {
                 earliest(&mut wake, Some(at));
             }
         }
+
+        earliest(&mut wake, self.unseen_reclaim_tick(now));
 
         earliest(&mut wake, self.scrollbar_tick(now));
 

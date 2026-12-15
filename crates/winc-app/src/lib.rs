@@ -19,8 +19,7 @@ mod credentials;
 mod elevated;
 mod field;
 mod frame_log;
-// 桌面的窗口按钮排布只在 Linux 上读取；解析部分在测试中也编译，各平台都能测。
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod gnome;
 mod icons;
 mod instance;
@@ -144,12 +143,25 @@ pub fn run() {
     // 配置中某个服务器的一项写了无法识别的键时，按内置服务器的设置节提示应写入的位置。
     winc_config::set_settings_sections(winc_lsp::settings_section);
 
-    // 配置必须在加载字体之前读出，第一帧即使用用户指定的字体和字号。读入配置时的问题显示在
-    // 界面中，按系统语言描述，界面语言随后按配置设定。
-    winc_i18n::set_locale(winc_i18n::Locale::system());
-    let (config, mut problems) = Config::load();
-    set_locale(config.language.unwrap_or_default().resolve());
-    problems.extend(keymap::install_from(&config));
+    // 首次读取使用系统语言，确定界面语言后按需重新生成提示。
+    let system = winc_i18n::Locale::system();
+    winc_i18n::set_locale(system);
+    let config_path = winc_config::config_path();
+    let (config, mut problems, source) = config_path
+        .as_deref()
+        .map(Config::load_with_source)
+        .unwrap_or_default();
+    let locale = config.language.unwrap_or_default().resolve();
+    set_locale(locale);
+    winc_core::movement::set_word_separators(config.word_separators.as_deref());
+    let shortcuts = keymap::install_from(&config);
+    if let Some(path) = &config_path {
+        if locale != system && !problems.is_empty() && !source.is_empty() {
+            problems = Config::parse_at(path, &source, false).1;
+        }
+        keymap::locate_shortcuts(path, &source, &mut problems, shortcuts);
+    }
+    drop(source);
     app::install_extension_languages(&config);
     app::remote::hosts::install(&config);
     for problem in &problems {
@@ -371,8 +383,6 @@ pub fn run() {
         eprintln!("winc: {problem}");
     }
 
-    // 设置页的改动写回该路径；无法计算路径（没有 HOME）时只修改内存中的配置。
-    let config_path = winc_config::config_path();
     // 临时打开（`--wait`、`-`）和测量时只有这一个窗口：不记现场、不备份，新窗口没有可记录的状态。
     let template = (!args.one_off() && !silent).then(|| winc::Template {
         config_path: config_path.clone(),
@@ -397,6 +407,7 @@ pub fn run() {
     app.watch_git_output();
     winc_editor::proxy::configure(&app.config);
     app.store.config_path = config_path;
+    app.config_notice(&problems);
     app.git.commit.set_flat(!state.commit_tree);
     let sort = crate::app::CommitSort::from_key(&state.commit_sort);
     app.git.commit.set_sort(sort);
@@ -404,6 +415,7 @@ pub fn run() {
     (app.editor).set_align_columns(app.config.align_columns != Some(false));
     (app.editor).set_render_controls(app.render_control_characters());
     app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
+    app.editor.diff_indent_heuristic = app.config.diff_indent_heuristic != Some(false);
     app.state = state;
     app.vim_restore_history();
     if restored_folder {
@@ -660,11 +672,12 @@ pub(crate) fn set_locale(locale: winc_i18n::Locale) -> bool {
 
 /// 返回汉字字形所用的语言，按界面语言决定。
 ///
-/// 界面为中文时使用简体中文字形，界面文字与字形一致；界面为英文时界面上没有汉字，文件中的
+/// 界面为中文时字形与界面文字的文字系统一致（简体或繁体）；界面为英文时界面上没有汉字，文件中的
 /// 汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
 pub(crate) fn cjk_language() -> Option<&'static str> {
     match current_locale() {
         winc_i18n::Locale::ZhCn => Some("zh-cn"),
+        winc_i18n::Locale::ZhHant => Some("zh-hant"),
         winc_i18n::Locale::EnUs => None,
     }
 }

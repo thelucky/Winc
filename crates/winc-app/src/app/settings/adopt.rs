@@ -53,6 +53,7 @@ impl App {
         let exclude = old.files_exclude != new.files_exclude;
         let diff_layout = old.diff_inline != new.diff_inline;
         let diff_collapse = old.diff_collapse_unchanged != new.diff_collapse_unchanged;
+        let diff_indent = old.diff_indent_heuristic != new.diff_indent_heuristic;
         let staging_view = old.git_staging_area != new.git_staging_area;
         let combined_view = old.git_combined_diff != new.git_combined_diff;
         let language = old.language != new.language;
@@ -86,7 +87,10 @@ impl App {
         let lsp_servers = old.lsp_servers != new.lsp_servers;
         let extension_languages = old.extension_languages != new.extension_languages;
         let terminal_position = old.terminal_right != new.terminal_right;
-        if old.remote_hosts != new.remote_hosts {
+        if old.remote_hosts != new.remote_hosts
+            || old.remote_server_dir != new.remote_server_dir
+            || old.remote_env != new.remote_env
+        {
             crate::app::remote::hosts::install(new);
         }
 
@@ -103,6 +107,9 @@ impl App {
         if let Some(width) = tab_width {
             self.editor.tab_width = width;
             self.ensure_caret_visible();
+        }
+        if old.app_icon != self.config.app_icon {
+            self.app_icon_changed();
         }
         if theme {
             self.apply_theme(self.config.theme.unwrap_or(ThemeChoice::Auto));
@@ -148,6 +155,9 @@ impl App {
         if diff_collapse {
             self.apply_diff_collapse();
         }
+        if diff_indent {
+            self.apply_diff_indent_heuristic();
+        }
         if diff_layout {
             self.apply_diff_layout();
         }
@@ -170,6 +180,9 @@ impl App {
             || old.network_proxy != self.config.network_proxy
         {
             winc_editor::proxy::configure(&self.config);
+        }
+        if old.word_separators != self.config.word_separators {
+            winc_core::movement::set_word_separators(self.config.word_separators.as_deref());
         }
         if images {
             self.preview.markdown.forget_images();

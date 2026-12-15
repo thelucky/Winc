@@ -308,13 +308,46 @@ impl Git {
     /// Git 查询失败时返回原因。
     pub fn in_log(&self, root: &Path, oid: &str, cancel: &Cancel) -> Result<bool, String> {
         let mut command = self.command(root);
-        command.args(["for-each-ref", "--format=%(refname)", "--contains"]);
+        // 只需要知道是否至少有一个引用包含该提交：`--count=1` 命中首个分支即停止，避免遍历上千标签。
+        command.args([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+        ]);
         command.args([oid, "refs/heads", "refs/remotes", "refs/tags"]);
         if !self.run(&mut command, SHOW_TIMEOUT, cancel)?.is_empty() {
             return Ok(true);
         }
         // 分离的 `HEAD` 不是引用，单独判断。
         Ok(self.is_ancestor(root, oid, "HEAD", cancel))
+    }
+
+    /// 返回文件 `path` 在当前历史中最近一次提交之前的那个提交号（`git log -n 2` 的第二条）。
+    ///
+    /// 文件未提交或历史上只有一次提交时返回 `Ok(None)`。
+    ///
+    /// # Errors
+    ///
+    /// 路径不在仓库内或 `git` 运行失败、超时、被取消时返回原因。
+    pub fn previous_revision(
+        &self,
+        root: &Path,
+        path: &Path,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, String> {
+        let rel = slash_path(root, path)?;
+        let mut command = self.command(root);
+        command.args(["log", "--format=%H", "-n", "2", "--"]);
+        command.arg(&rel);
+        let out = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .lines()
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
     }
 
     /// 提交 `ancestor` 是否为 `descendant` 的祖先（或同一个提交）；查询失败时视为不是。
@@ -607,11 +640,13 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<CommitFile>, String> {
         // 文件和行数一次取齐：`--raw` 的各条在前，`--numstat` 的各条按同样的顺序跟在后面。
+        // `-l200` 限定重命名检测上限，避免万级文件改动的大提交触发 O(N²) 耗时超时。
         let mut command = self.command(root);
         command.args([
             "diff-tree",
             "-r",
             "-M",
+            "-l200",
             "-z",
             "--no-commit-id",
             "--raw",
